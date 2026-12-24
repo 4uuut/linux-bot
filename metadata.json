@@ -1,0 +1,6 @@
+{
+  "name": "PulseBot 24/7 Discord Control",
+  "description": "24/7 Discord bot runtime with live gateway status, slash & prefix commands, auto-responders, and keep-alive health monitoring.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

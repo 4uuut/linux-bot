@@ -1,0 +1,506 @@
+import {
+  ChannelType,
+  PermissionFlagsBits,
+  SlashCommandBuilder,
+} from 'discord.js';
+
+export function buildViennaSlashCommands() {
+  return [
+    new SlashCommandBuilder()
+      .setName('ping')
+      .setDescription('Cek latensi gateway dan uptime 24/7 bot'),
+    new SlashCommandBuilder()
+      .setName('help')
+      .setDescription('Lihat daftar lengkap perintah Guard Sistem Linux Store'),
+    new SlashCommandBuilder()
+      .setName('serverinfo')
+      .setDescription('Tampilkan statistik ringkas server Discord ini'),
+    new SlashCommandBuilder()
+      .setName('userinfo')
+      .setDescription('Tampilkan informasi akun member')
+      .addUserOption((opt) =>
+        opt.setName('target').setDescription('Member yang ingin dicek').setRequired(false)
+      ),
+    new SlashCommandBuilder()
+      .setName('poll')
+      .setDescription('Buat voting cepat dengan reaksi 1️⃣ dan 2️⃣')
+      .addStringOption((opt) =>
+        opt.setName('pertanyaan').setDescription('Pertanyaan voting').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('opsi1').setDescription('Pilihan pertama').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('opsi2').setDescription('Pilihan kedua').setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('say')
+      .setDescription('Kirim pesan atas nama bot (khusus moderator)')
+      .addStringOption((opt) =>
+        opt.setName('pesan').setDescription('Isi pesan yang dikirim').setRequired(true)
+      )
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+    new SlashCommandBuilder()
+      .setName('set')
+      .setDescription('Konfigurasi panel dan channel utama Guard Sistem Linux Store')
+      .addSubcommand((sub) =>
+        sub
+          .setName('welcome')
+          .setDescription('Atur channel dan pesan welcome member baru')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel welcome')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+          .addStringOption((opt) =>
+            opt.setName('judul').setDescription('Judul welcome (opsional)').setRequired(false)
+          )
+          .addStringOption((opt) =>
+            opt.setName('deskripsi').setDescription('Deskripsi welcome, gunakan {user} (opsional)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('ticket')
+          .setDescription('Atur panel tiket, kategori, Member role, dan Purchase Log')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel tujuan panel tiket')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('verify')
+          .setDescription('Pasang panel verifikasi & atur role verifikasi')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel panel verifikasi')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+          .addRoleOption((opt) =>
+            opt.setName('role').setDescription('Role yang diberikan setelah verifikasi').setRequired(true)
+          )
+          .addRoleOption((opt) =>
+            opt.setName('reset_role').setDescription('Role yang diizinkan memakai /reset verif').setRequired(true)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('order')
+          .setDescription('Pilih channel tujuan tombol ORDER pada pricelist')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel pemesanan / tiket')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('panel')
+      .setDescription('Kirim ulang panel tersimpan')
+      .addSubcommand((sub) =>
+        sub.setName('verif').setDescription('Kirim ulang panel verifikasi dari pengaturan tersimpan')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('ticket').setDescription('Kirim ulang panel Ticket Center dari pengaturan tersimpan')
+      ),
+
+    new SlashCommandBuilder()
+      .setName('reset')
+      .setDescription('Reset status member')
+      .addSubcommand((sub) =>
+        sub
+          .setName('verif')
+          .setDescription('Hapus status verifikasi dan cooldown member')
+          .addUserOption((opt) =>
+            opt.setName('anggota').setDescription('Member manusia yang akan direset').setRequired(true)
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('inviter')
+      .setDescription('Atur channel dan template pesan inviter')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel log undangan')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('welcome')
+      .setDescription('Uji coba atau aktif/nonaktifkan kartu Welcome member baru (Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addSubcommand((sub) =>
+        sub
+          .setName('test')
+          .setDescription('Kirim pratinjau pesan & banner Welcome sekarang')
+          .addUserOption((opt) =>
+            opt.setName('anggota').setDescription('Member contoh (opsional)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('toggle')
+          .setDescription('Aktifkan atau matikan fitur Welcome otomatis')
+          .addBooleanOption((opt) =>
+            opt.setName('aktif').setDescription('Status aktif Welcome').setRequired(true)
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('invites')
+      .setDescription('Cek jumlah invite member atau leaderboard top inviter server')
+      .addUserOption((opt) =>
+        opt.setName('anggota').setDescription('Member yang ingin dicek (kosongkan untuk leaderboard)').setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('inviter-test')
+      .setDescription('Kirim contoh log undangan ke channel Inviter Log tersimpan (Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addUserOption((opt) =>
+        opt.setName('anggota').setDescription('Member yang bergabung (opsional)').setRequired(false)
+      )
+      .addUserOption((opt) =>
+        opt.setName('pengundang').setDescription('Member pengundang (opsional)').setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('announcement')
+      .setDescription('Buat pengumuman dengan pratinjau kartu')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel tujuan pengumuman')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('edit-pesan')
+      .setDescription('Ubah template pesan Payment Log (Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('pricelist')
+      .setDescription('Buat & kirim kartu pricelist dengan tombol Buy otomatis buka tiket (Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('qrist')
+      .setDescription('Buat invoice pembayaran QRIS manual di channel ini'),
+
+    new SlashCommandBuilder()
+      .setName('acc')
+      .setDescription('Persetujuan admin')
+      .addSubcommand((sub) =>
+        sub.setName('payment').setDescription('Setujui 1 transaksi QRIS pending di channel ini')
+      ),
+
+    new SlashCommandBuilder()
+      .setName('paymentlog')
+      .setDescription('Kirim kartu Purchase Log resmi ke channel Payment Log (Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addUserOption((opt) =>
+        opt.setName('pembeli').setDescription('Member pembeli').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('item').setDescription('Nama produk / layanan').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('total')
+          .setDescription('Total harga dalam Rupiah (contoh: 40000)')
+          .setMinValue(0)
+          .setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('kode').setDescription('Kode tiket/order (opsional, misal DWGBM)').setRequired(false)
+      )
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel tujuan (kosongkan untuk memakai channel Purchase Log tersimpan)')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('hapus')
+      .setDescription('Hapus pesan di channel ini')
+      .addSubcommand((sub) =>
+        sub
+          .setName('chat')
+          .setDescription('Hapus pesan (kosongkan jumlah untuk seluruh riwayat channel)')
+          .addIntegerOption((opt) =>
+            opt
+              .setName('jumlah')
+              .setDescription('Jumlah pesan yang dihapus (kosongkan untuk semua)')
+              .setMinValue(1)
+              .setMaxValue(2147483647)
+              .setRequired(false)
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('set-modrole')
+      .setDescription('Atur role moderator untuk perintah moderasi & pengecualian AutoMod')
+      .addRoleOption((opt) => opt.setName('role').setDescription('Role moderator').setRequired(true))
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('set-modlog')
+      .setDescription('Atur channel log kasus moderasi & AutoMod')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel modlog')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(true)
+      )
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('mod-config')
+      .setDescription('Aktifkan atau nonaktifkan filter AutoMod')
+      .addStringOption((opt) =>
+        opt
+          .setName('filter')
+          .setDescription('Filter AutoMod')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Anti-Spam (4 pesan / 5 detik)', value: 'antiSpam' },
+            { name: 'Anti-Phishing / Scam & Malware', value: 'antiPhishing' },
+            { name: 'Anti-Porn / NSFW Link & Image', value: 'antiPorn' },
+            { name: 'Anti-Image Spam (Flood Media)', value: 'antiImageSpam' },
+            { name: 'Anti-Link (http/https/www)', value: 'antiLink' },
+            { name: 'Mention Spam (5+ mention)', value: 'mentionSpam' },
+            { name: 'Discord Invite Link', value: 'inviteFilter' }
+          )
+      )
+      .addBooleanOption((opt) => opt.setName('aktif').setDescription('Status aktif').setRequired(true))
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('set-punishment')
+      .setDescription('Atur hukuman AutoMod per aturan')
+      .addStringOption((opt) =>
+        opt
+          .setName('filter')
+          .setDescription('Aturan AutoMod')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Anti-Spam', value: 'antiSpam' },
+            { name: 'Anti-Phishing / Scam', value: 'antiPhishing' },
+            { name: 'Anti-Porn / NSFW Link & Image', value: 'antiPorn' },
+            { name: 'Anti-Image Spam', value: 'antiImageSpam' },
+            { name: 'Anti-Link', value: 'antiLink' },
+            { name: 'Mention Spam', value: 'mentionSpam' },
+            { name: 'Discord Invite', value: 'inviteFilter' }
+          )
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('hukuman')
+          .setDescription('Jenis hukuman')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Warning', value: 'warn' },
+            { name: 'Timeout (10 menit)', value: 'timeout' },
+            { name: 'Kick', value: 'kick' },
+            { name: 'Ban', value: 'ban' }
+          )
+      )
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('server-scan')
+      .setDescription('Pindai otomatis struktur kategori, channel, dan role server ini')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('warn')
+      .setDescription('Berikan peringatan ke member')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan peringatan').setRequired(true)),
+
+    new SlashCommandBuilder()
+      .setName('warnings')
+      .setDescription('Lihat daftar peringatan milik member')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true)),
+
+    new SlashCommandBuilder()
+      .setName('clear-warnings')
+      .setDescription('Bersihkan daftar peringatan aktif milik member')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true)),
+
+    new SlashCommandBuilder()
+      .setName('timeout')
+      .setDescription('Timeout member dalam durasi menit')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
+      .addIntegerOption((opt) =>
+        opt
+          .setName('menit')
+          .setDescription('Durasi menit (1–40320)')
+          .setMinValue(1)
+          .setMaxValue(40320)
+          .setRequired(true)
+      )
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan timeout').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('untimeout')
+      .setDescription('Cabut timeout member')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('kick')
+      .setDescription('Keluarkan member dari server')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan kick').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('ban')
+      .setDescription('Ban member dari server')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan ban').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('unban')
+      .setDescription('Cabut ban berdasarkan User ID')
+      .addStringOption((opt) => opt.setName('user_id').setDescription('Discord User ID').setRequired(true))
+      .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan unban').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('modlogs')
+      .setDescription('Lihat kasus moderasi terbaru di server')
+      .addUserOption((opt) => opt.setName('anggota').setDescription('Filter member tertentu').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('case')
+      .setDescription('Lihat detail satu nomor kasus moderasi')
+      .addIntegerOption((opt) => opt.setName('nomor').setDescription('Nomor kasus').setMinValue(1).setRequired(true)),
+
+    // Voice & Music Player commands
+    new SlashCommandBuilder()
+      .setName('join')
+      .setDescription('Ajak bot masuk ke voice channel tempat kamu berada atau yang dipilih')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Voice channel tujuan (opsional)')
+          .addChannelTypes(ChannelType.GuildVoice, ChannelType.GuildStageVoice)
+          .setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('leave')
+      .setDescription('Hentikan musik dan keluarkan bot dari voice channel'),
+
+    new SlashCommandBuilder()
+      .setName('play')
+      .setDescription('Putar lagu dari YouTube, Spotify, SoundCloud, link audio, atau judul lagu')
+      .addStringOption((opt) =>
+        opt
+          .setName('lagu')
+          .setDescription('Link YouTube/Spotify/SoundCloud/MP3 atau ketik judul lagu')
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('pause')
+      .setDescription('Jeda lagu yang sedang diputar'),
+
+    new SlashCommandBuilder()
+      .setName('resume')
+      .setDescription('Lanjutkan pemutaran lagu yang dijeda'),
+
+    new SlashCommandBuilder()
+      .setName('skip')
+      .setDescription('Lewati ke lagu berikutnya di antrean'),
+
+    new SlashCommandBuilder()
+      .setName('stop')
+      .setDescription('Hentikan lagu dan kosongkan antrean (bot tetap di voice channel)'),
+
+    new SlashCommandBuilder()
+      .setName('queue')
+      .setDescription('Lihat lagu yang sedang diputar dan daftar antrean'),
+
+    new SlashCommandBuilder()
+      .setName('nowplaying')
+      .setDescription('Tampilkan info lagu yang sedang diputar dengan tombol kontrol'),
+
+    new SlashCommandBuilder()
+      .setName('volume')
+      .setDescription('Atur volume musik bot (1–150%)')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('persen')
+          .setDescription('Level volume (1–150)')
+          .setMinValue(1)
+          .setMaxValue(150)
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('loop')
+      .setDescription('Atur mode pengulangan lagu atau antrean')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih mode loop')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Mati (Off)', value: 'off' },
+            { name: 'Ulangi 1 Lagu', value: 'track' },
+            { name: 'Ulangi Semua Antrean', value: 'queue' }
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('shuffle')
+      .setDescription('Acak urutan lagu di antrean'),
+
+    new SlashCommandBuilder()
+      .setName('autoplay')
+      .setDescription('Otomatis putar lagu random/terkait saat antrean habis')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih on/off (kosongkan untuk toggle)')
+          .setRequired(false)
+          .addChoices(
+            { name: 'Aktif (ON)', value: 'on' },
+            { name: 'Mati (OFF)', value: 'off' }
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('247')
+      .setDescription('Aktifkan/matikan mode musik 24 jam nonstop (bot tetap di voice walau pengundang keluar)')
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Pilih on/off (kosongkan untuk toggle)')
+          .setRequired(false)
+          .addChoices(
+            { name: 'Aktif (ON)', value: 'on' },
+            { name: 'Mati (OFF)', value: 'off' }
+          )
+      ),
+  ];
+}

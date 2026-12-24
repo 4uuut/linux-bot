@@ -1,0 +1,2557 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import {
+  ActivityType,
+  ChannelType,
+  Client,
+  EmbedBuilder,
+  Events,
+  GatewayIntentBits,
+  REST,
+  Routes,
+} from 'discord.js';
+import type { Guild, GuildMember } from 'discord.js';
+import { buildViennaSlashCommands } from './bot/commands.ts';
+import { normalizeDomainList } from './bot/automod.ts';
+import {
+  buildGuildStructureSnapshot,
+  scanGuildStructure,
+} from './bot/guildScanner.ts';
+import {
+  handleGuildMemberAdd,
+  handleGuildMemberRemove,
+  handleInteractionCreate,
+  handleMessageCreate,
+  handleMessageUpdate,
+  publishManualProductCard,
+  refreshSavedPanelsOnStartup,
+  resolveSellerMember,
+  sanitizeSellerName,
+  syncGuildInviteCache,
+} from './bot/handlers.ts';
+import {
+  controlMusic,
+  destroyAllMusicSessions,
+  enqueueAndPlayTracks,
+  getAllMusicSnapshots,
+  getMusicSnapshot,
+  handleVoiceStateUpdate,
+  isVoiceChannelValid,
+  joinGuildVoiceChannel,
+  leaveGuildVoice,
+  playVoiceTestTone,
+  resolveMusicTracks,
+} from './bot/music.ts';
+import { ensureMusicSourceApplicationEmojis } from './bot/musicIcons.ts';
+import {
+  DEFAULT_APPLICATION_ID,
+  DEFAULT_GUILD_ID,
+  ensureGuildData,
+  getImageCacheDir,
+  getUploadedAssetsDir,
+  loadStore,
+  saveStore,
+} from './bot/store.ts';
+import type { PersistedStore } from './bot/store.ts';
+import { applyDeclarativeUpdate, buildExportBundle } from './bot/importer.ts';
+import {
+  buildBridgeSnapshot,
+  ensureBridgeConfig,
+  getEffectiveSyncSecret,
+  pullFromVercel,
+  pushToVercel,
+  sanitizeBridgeStatus,
+  testVercelConnection,
+  triggerVercelDeployHook,
+  verifyBridgeSecret,
+} from './bot/bridge.ts';
+import {
+  fetchCachedImageAttachment,
+  isLocalUploadedAssetPath,
+  isSafeHttpsUrl,
+  renderWelcomeBannerBuffer,
+  resolveImageOrPinterestUrl,
+} from './bot/utils.ts';
+import type {
+  ActivityKind,
+  ActivityLogEntry,
+  AutoModConfig,
+  AutoModRuleKey,
+  AutoResponderRule,
+  BotConnectionState,
+  BotSettings,
+  BotStatusSnapshot,
+  CustomCommand,
+  GuildStructureTrigger,
+  GuildSummary,
+  GuildViennaData,
+  LogCategory,
+  ManualProduct,
+  MatchType,
+  PresenceStatus,
+  PunishmentType,
+} from './src/types.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const SERVER_STARTED_AT = Date.now();
+
+let store: PersistedStore = loadStore();
+const activityLogs: ActivityLogEntry[] = [];
+
+function pushLog(type: LogCategory, summary: string, detail: string): void {
+  activityLogs.unshift({
+    id: crypto.randomUUID(),
+    timestamp: Date.now(),
+    type,
+    summary,
+    detail,
+  });
+  if (activityLogs.length > 80) {
+    activityLogs.length = 80;
+  }
+}
+
+let client: Client | null = null;
+let botState: BotConnectionState = 'disconnected';
+let botError: string | null = null;
+let botReadyAt: number | null = null;
+let slashCommandsRegistered = 0;
+let privilegedIntentsFallback = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let botStartChain: Promise<void> = Promise.resolve();
+
+function getTokenFromEnv(): string {
+  return (process.env.DISCORD_BOT_TOKEN || '').trim();
+}
+
+function mapActivityType(kind: ActivityKind): ActivityType {
+  switch (kind) {
+    case 'Playing':
+      return ActivityType.Playing;
+    case 'Listening':
+      return ActivityType.Listening;
+    case 'Competing':
+      return ActivityType.Competing;
+    case 'Watching':
+    default:
+      return ActivityType.Watching;
+  }
+}
+
+function applyBotPresence(): void {
+  if (!client?.user) return;
+  try {
+    client.user.setPresence({
+      status: store.settings.presenceStatus,
+      activities: store.settings.activityText.trim()
+        ? [
+            {
+              name: store.settings.activityText.trim(),
+              type: mapActivityType(store.settings.activityType),
+            },
+          ]
+        : [],
+    });
+  } catch {
+    // Ignore transient presence errors
+  }
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (days > 0) return `${days}h ${hours}j ${minutes}m`;
+  if (hours > 0) return `${hours}j ${minutes}m ${seconds}d`;
+  if (minutes > 0) return `${minutes}m ${seconds}d`;
+  return `${seconds}d`;
+}
+
+const runtimeCtx = {
+  getStore: () => store,
+  setStore: (next: PersistedStore) => {
+    store = next;
+  },
+  pushLog,
+  getUptimeString: () => formatDuration(botReadyAt ? Date.now() - botReadyAt : Date.now() - SERVER_STARTED_AT),
+};
+
+const structureScanTimers = new Map<string, NodeJS.Timeout>();
+
+function isValidSnowflakeId(value: string): boolean {
+  return /^\d{15,25}$/.test(value);
+}
+
+async function performGuildStructureScan(
+  guild: Guild,
+  trigger: GuildStructureTrigger
+): Promise<ReturnType<typeof buildGuildStructureSnapshot>> {
+  const snapshot = await scanGuildStructure(guild, trigger);
+  store.structureSnapshots = store.structureSnapshots ?? {};
+  store.structureSnapshots[guild.id] = snapshot;
+  ensureGuildData(store, guild.id);
+  saveStore(store);
+  if (trigger === 'guild_join' || trigger === 'manual') {
+    pushLog(
+      'system',
+      trigger === 'guild_join'
+        ? `Server baru dipindai: ${guild.name}`
+        : `Struktur server dipindai: ${guild.name}`,
+      `${snapshot.channels.length} channel · ${snapshot.roles.length} role`
+    );
+    triggerAutoPushIfEnabled();
+  }
+  return snapshot;
+}
+
+function scheduleGuildStructureScan(guild: Guild, trigger: GuildStructureTrigger): void {
+  const existing = structureScanTimers.get(guild.id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    structureScanTimers.delete(guild.id);
+    void performGuildStructureScan(guild, trigger).catch(() => undefined);
+  }, 3000);
+  timer.unref?.();
+  structureScanTimers.set(guild.id, timer);
+}
+
+async function registerSlashCommandsForGuild(token: string, appId: string, guildId: string): Promise<void> {
+  const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
+  const rest = new REST({ version: '10' }).setToken(token);
+  await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: definitions });
+  pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${guildId}`);
+}
+
+async function registerSlashCommands(token: string, clientId: string, guildIds: string[] = []): Promise<void> {
+  const definitions = buildViennaSlashCommands().map((cmd) => cmd.toJSON());
+  const rest = new REST({ version: '10' }).setToken(token);
+  const appId =
+    clientId ||
+    (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
+    DEFAULT_APPLICATION_ID;
+
+  const uniqueGuildIds = [...new Set(guildIds.filter((id) => isValidSnowflakeId(id)))];
+  if (uniqueGuildIds.length > 0) {
+    for (const gid of uniqueGuildIds) {
+      await rest.put(Routes.applicationGuildCommands(appId, gid), { body: definitions });
+      pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${gid}`);
+    }
+  } else {
+    const fallbackGuildId = (process.env.DISCORD_GUILD_ID ?? '').trim() || DEFAULT_GUILD_ID;
+    if (fallbackGuildId) {
+      await rest.put(Routes.applicationGuildCommands(appId, fallbackGuildId), { body: definitions });
+      pushLog('system', 'Guild slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store aktif di server ${fallbackGuildId}`);
+    } else {
+      await rest.put(Routes.applicationCommands(appId), { body: definitions });
+      pushLog('system', 'Global slash command tersinkron', `${definitions.length} perintah Guard Sistem Linux Store siap dipakai`);
+    }
+  }
+  slashCommandsRegistered = definitions.length;
+}
+
+function parseHexColor(hex: string): number {
+  const cleaned = hex.replace('#', '');
+  const parsed = Number.parseInt(cleaned, 16);
+  return Number.isNaN(parsed) ? 0x4f46e5 : parsed;
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer) return;
+  const token = getTokenFromEnv();
+  if (!token) return;
+  const delayMs = Math.min(30000, 3000 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void startDiscordBot(false);
+  }, delayMs);
+}
+
+async function destroyDiscordClient(): Promise<void> {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  destroyAllMusicSessions();
+  if (client) {
+    try {
+      client.removeAllListeners();
+      await client.destroy();
+    } catch {
+      // Ignore cleanup errors
+    }
+    client = null;
+  }
+}
+
+async function startDiscordBot(useBasicIntentsOnly: boolean): Promise<void> {
+  const run = botStartChain.then(() => startDiscordBotInternal(useBasicIntentsOnly));
+  botStartChain = run.catch(() => undefined);
+  return run;
+}
+
+async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<void> {
+  const token = getTokenFromEnv();
+  if (!token) {
+    await destroyDiscordClient();
+    botState = 'missing_token';
+    botError = 'Variabel lingkungan DISCORD_BOT_TOKEN belum dikonfigurasi di Secrets.';
+    botReadyAt = null;
+    return;
+  }
+
+  await destroyDiscordClient();
+  botState = 'connecting';
+  botError = null;
+  privilegedIntentsFallback = useBasicIntentsOnly;
+
+  const intents = useBasicIntentsOnly
+    ? [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildInvites,
+        GatewayIntentBits.GuildVoiceStates,
+      ]
+    : [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildInvites,
+        GatewayIntentBits.GuildVoiceStates,
+      ];
+
+  const nextClient = new Client({ intents });
+  client = nextClient;
+
+  nextClient.once(Events.ClientReady, async (readyClient) => {
+    if (client !== nextClient) return;
+    botState = 'online';
+    botError = null;
+    botReadyAt = Date.now();
+    reconnectAttempt = 0;
+    applyBotPresence();
+    pushLog(
+      'system',
+      `Guard Sistem Linux Store terhubung sebagai ${readyClient.user.tag}`,
+      `Aktif di ${readyClient.guilds.cache.size} server`
+    );
+
+    try {
+      const connectedGuildIds = [...readyClient.guilds.cache.keys()];
+      for (const gid of connectedGuildIds) {
+        const gData = ensureGuildData(store, gid);
+        gData.applicationId = readyClient.user.id;
+      }
+      saveStore(store);
+      await registerSlashCommands(token, readyClient.user.id, connectedGuildIds);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal sinkronisasi slash command';
+      pushLog('error', 'Sinkronisasi slash command tertunda', msg);
+    }
+
+    await syncGuildInviteCache(readyClient);
+    await ensureMusicSourceApplicationEmojis(readyClient, (s, d) => pushLog('music', s, d));
+    for (const guild of readyClient.guilds.cache.values()) {
+      await performGuildStructureScan(guild, 'ready').catch(() => undefined);
+    }
+    await refreshSavedPanelsOnStartup(readyClient, runtimeCtx);
+
+    // Restore persisted 24/7 voice music sessions automatically after startup
+    for (const guild of readyClient.guilds.cache.values()) {
+      const gData = ensureGuildData(store, guild.id);
+      const saved247 = gData.music247;
+      if (saved247?.enabled && saved247.voiceChannelId) {
+        const vc = guild.channels.cache.get(saved247.voiceChannelId);
+        if (vc && isVoiceChannelValid(vc)) {
+          const textCh = saved247.textChannelId
+            ? guild.channels.cache.get(saved247.textChannelId)
+            : null;
+          setTimeout(() => {
+            if (!client?.isReady() || client !== nextClient) return;
+            void joinGuildVoiceChannel(guild, vc, {
+              textChannelId: saved247.textChannelId,
+              textChannel: textCh && textCh.isTextBased() ? textCh : null,
+              mode247: true,
+              autoStart247: true,
+              onLog: (s, d) => pushLog('music', s, d),
+              onMode247Change: (enabled, voiceChannelId, textChannelId) => {
+                const target = ensureGuildData(store, guild.id);
+                target.music247 = { enabled, voiceChannelId, textChannelId };
+                saveStore(store);
+              },
+            }).catch((err) => {
+              const msg = err instanceof Error ? err.message : 'Gagal auto-join 24/7';
+              pushLog('error', `Auto-join 24/7 gagal (${guild.name})`, msg);
+            });
+          }, 3000).unref?.();
+        }
+      }
+    }
+  });
+
+  nextClient.on(Events.ShardDisconnect, () => {
+    if (client !== nextClient) return;
+    botState = 'disconnected';
+    pushLog('system', 'Koneksi gateway terputus', 'Menjadwalkan reconnect otomatis...');
+    scheduleReconnect();
+  });
+
+  nextClient.on(Events.ShardReconnecting, () => {
+    if (client !== nextClient) return;
+    botState = 'connecting';
+  });
+
+  nextClient.on(Events.ShardResume, () => {
+    if (client !== nextClient) return;
+    botState = 'online';
+    botError = null;
+    applyBotPresence();
+  });
+
+  nextClient.on(Events.Error, (err) => {
+    if (client !== nextClient) return;
+    pushLog('error', 'Gateway error', err.message);
+  });
+
+  nextClient.on(Events.InviteCreate, () => {
+    if (client !== nextClient) return;
+    void syncGuildInviteCache(nextClient);
+  });
+
+  nextClient.on(Events.InviteDelete, () => {
+    if (client !== nextClient) return;
+    void syncGuildInviteCache(nextClient);
+  });
+
+  nextClient.on(Events.GuildMemberAdd, (member) => {
+    if (client !== nextClient) return;
+    void handleGuildMemberAdd(nextClient, member, runtimeCtx);
+  });
+
+  nextClient.on(Events.GuildMemberRemove, (member) => {
+    if (client !== nextClient) return;
+    if (!member.partial) {
+      void handleGuildMemberRemove(member, runtimeCtx);
+    }
+  });
+
+  nextClient.on(Events.InteractionCreate, (interaction) => {
+    if (client !== nextClient) return;
+    void handleInteractionCreate(nextClient, interaction, runtimeCtx);
+  });
+
+  nextClient.on(Events.MessageCreate, (message) => {
+    if (client !== nextClient) return;
+    void handleMessageCreate(nextClient, message, runtimeCtx);
+  });
+
+  nextClient.on(Events.MessageUpdate, (_oldMsg, newMsg) => {
+    if (client !== nextClient) return;
+    if (newMsg.partial) {
+      void newMsg.fetch().then((full) => handleMessageUpdate(nextClient, full, runtimeCtx)).catch(() => undefined);
+      return;
+    }
+    void handleMessageUpdate(nextClient, newMsg, runtimeCtx);
+  });
+
+  nextClient.on(Events.VoiceStateUpdate, (oldState, newState) => {
+    if (client !== nextClient) return;
+    handleVoiceStateUpdate(nextClient.user?.id, oldState, newState);
+  });
+
+  nextClient.on(Events.GuildCreate, (guild) => {
+    if (client !== nextClient) return;
+    void (async () => {
+      const gData = ensureGuildData(store, guild.id);
+      if (nextClient.user?.id) gData.applicationId = nextClient.user.id;
+      await performGuildStructureScan(guild, 'guild_join');
+      const tokenVal = getTokenFromEnv();
+      const appId =
+        nextClient.user?.id ||
+        (process.env.DISCORD_APPLICATION_ID ?? '').trim() ||
+        DEFAULT_APPLICATION_ID;
+      if (tokenVal && appId) {
+        await registerSlashCommandsForGuild(tokenVal, appId, guild.id).catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Gagal sinkron perintah di server baru';
+          pushLog('error', `Sinkron perintah gagal (${guild.name})`, msg);
+        });
+      }
+      await syncGuildInviteCache(nextClient);
+    })();
+  });
+
+  nextClient.on(Events.ChannelCreate, (channel) => {
+    if (client !== nextClient) return;
+    if ('guild' in channel && channel.guild) {
+      scheduleGuildStructureScan(channel.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.ChannelDelete, (channel) => {
+    if (client !== nextClient) return;
+    if ('guild' in channel && channel.guild) {
+      scheduleGuildStructureScan(channel.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.ChannelUpdate, (_oldCh, newCh) => {
+    if (client !== nextClient) return;
+    if ('guild' in newCh && newCh.guild) {
+      scheduleGuildStructureScan(newCh.guild, 'structure_change');
+    }
+  });
+  nextClient.on(Events.GuildRoleCreate, (role) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(role.guild, 'structure_change');
+  });
+  nextClient.on(Events.GuildRoleDelete, (role) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(role.guild, 'structure_change');
+  });
+  nextClient.on(Events.GuildRoleUpdate, (_oldRole, newRole) => {
+    if (client !== nextClient) return;
+    scheduleGuildStructureScan(newRole.guild, 'structure_change');
+  });
+
+  try {
+    await nextClient.login(token);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const lower = message.toLowerCase();
+
+    if (lower.includes('disallowed intents') && !useBasicIntentsOnly) {
+      pushLog(
+        'system',
+        'Privileged intents belum aktif di Portal Discord',
+        'Beralih otomatis ke mode dasar agar bot tetap online.'
+      );
+      await startDiscordBotInternal(true);
+      return;
+    }
+
+    if (lower.includes('invalid token') || lower.includes('an invalid token was provided')) {
+      botState = 'auth_error';
+      botError =
+        'Token Discord ditolak oleh gateway. Reset token di Discord Developer Portal lalu perbarui DISCORD_BOT_TOKEN di Secrets.';
+      pushLog('error', 'Autentikasi token gagal', 'Token ditolak oleh Discord Gateway');
+      return;
+    }
+
+    botState = 'disconnected';
+    botError = message;
+    pushLog('error', 'Gagal terhubung ke Discord', message);
+    scheduleReconnect();
+  }
+}
+
+function getGuildSummaries(): GuildSummary[] {
+  if (!client?.isReady()) return [];
+  return client.guilds.cache.map((guild) => {
+    const snap = buildGuildStructureSnapshot(guild, 'ready');
+    const saved = store.structureSnapshots?.[guild.id];
+    return {
+      id: guild.id,
+      name: guild.name,
+      memberCount: guild.memberCount,
+      iconUrl: guild.iconURL({ size: 128 }),
+      ownerId: snap.ownerId,
+      lastScannedAt: saved?.scannedAt ?? null,
+      channels: snap.channels,
+      roles: snap.roles,
+    };
+  });
+}
+
+function getPrimaryGuildId(): string {
+  const connectedFirst = client?.guilds.cache.first()?.id;
+  if (connectedFirst) return connectedFirst;
+  const envGuild = (process.env.DISCORD_GUILD_ID ?? '').trim();
+  if (envGuild) return envGuild;
+  const existingKeys = Object.keys(store.guilds);
+  return existingKeys[0] ?? DEFAULT_GUILD_ID;
+}
+
+function buildStatusSnapshot(): BotStatusSnapshot {
+  const tokenConfigured = getTokenFromEnv().length > 0;
+  const guilds = getGuildSummaries();
+  const memberCount = guilds.reduce((sum, g) => sum + g.memberCount, 0);
+  const appUrl = (process.env.APP_URL ?? '').trim();
+  const keepAliveUrl = appUrl ? `${appUrl.replace(/\/$/, '')}/health` : '/health';
+
+  return {
+    connected: Boolean(client?.isReady() && botState === 'online'),
+    state: botState,
+    errorMessage: botError,
+    botTag: client?.user?.tag ?? null,
+    botId: client?.user?.id ?? null,
+    avatarUrl: client?.user?.displayAvatarURL({ size: 256 }) ?? null,
+    pingMs: client?.isReady() ? Math.max(0, Math.round(client.ws.ping)) : null,
+    uptimeMs: botReadyAt ? Date.now() - botReadyAt : Date.now() - SERVER_STARTED_AT,
+    startedAt: SERVER_STARTED_AT,
+    guildCount: guilds.length,
+    memberCount,
+    guilds,
+    keepAliveUrl,
+    tokenConfigured,
+    slashCommandsRegistered,
+    privilegedIntentsFallback,
+    primaryGuildId: getPrimaryGuildId(),
+  };
+}
+
+const VALID_PRESENCE: PresenceStatus[] = ['online', 'idle', 'dnd'];
+const VALID_ACTIVITY: ActivityKind[] = ['Watching', 'Playing', 'Listening', 'Competing'];
+const VALID_MATCH_TYPES: MatchType[] = ['contains', 'exact', 'startsWith'];
+const VALID_PUNISHMENTS: PunishmentType[] = ['warn', 'timeout', 'kick', 'ban'];
+
+function isValidHex(color: string): boolean {
+  return /^#[0-9a-fA-F]{6}$/.test(color);
+}
+
+function isSnowflakeOrEmpty(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (trimmed === '') return '';
+  return /^\d{17,22}$/.test(trimmed) ? trimmed : null;
+}
+
+function clearWelcomeBgCache(): void {
+  try {
+    const cacheDir = getImageCacheDir();
+    if (!fs.existsSync(cacheDir)) return;
+    for (const file of fs.readdirSync(cacheDir)) {
+      if (file.startsWith('welcome-bg-')) {
+        const target = path.resolve(cacheDir, file);
+        if (target.startsWith(cacheDir + path.sep)) {
+          fs.unlinkSync(target);
+        }
+      }
+    }
+  } catch {
+    // Ignore cache cleanup errors
+  }
+}
+
+function detectImageExtensionFromMagic(buf: Buffer): 'png' | 'jpg' | 'gif' | 'webp' | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) {
+    return 'gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+function resolveRequestOrigin(req: Request): string | undefined {
+  const host = req.get('host');
+  if (!host) return undefined;
+  const proto = req.get('x-forwarded-proto')?.split(',')[0]?.trim() || req.protocol || 'https';
+  return `${proto}://${host}`;
+}
+
+function triggerAutoPushIfEnabled(): void {
+  const cfg = ensureBridgeConfig(store);
+  if (!cfg.enabled || !cfg.autoSyncOnChange) return;
+  const url = cfg.vercelAppUrl || (process.env.VERCEL_APP_URL ?? '').trim();
+  if (!isSafeHttpsUrl(url) || !getEffectiveSyncSecret(store)) return;
+  void pushToVercel(store, getPrimaryGuildId(), pushLog);
+}
+
+const app = express();
+
+// Scoped CORS for Vercel <-> AI Studio two-way bridge
+app.use(['/api/bridge', '/api/bot'], (req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  const cfg = ensureBridgeConfig(store);
+  const rawVercelUrl = cfg.vercelAppUrl || (process.env.VERCEL_APP_URL ?? '').trim();
+  const parsedVercel = cfg.enabled && rawVercelUrl ? isSafeHttpsUrl(rawVercelUrl) : null;
+
+  if (origin && parsedVercel && origin === parsedVercel.origin) {
+    res.setHeader('Access-Control-Allow-Origin', parsedVercel.origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vienna-sync-secret');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
+// Route-level 10MB JSON limit specifically for direct asset uploads
+app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const body = req.body as { field?: unknown; fileName?: unknown; dataUrl?: unknown };
+  const field = typeof body.field === 'string' ? body.field.trim() : '';
+  const allowedFields = new Set([
+    'welcomeBackgroundUrl',
+    'verifyBannerUrl',
+    'ticketBannerUrl',
+    'qrisImageUrl',
+    'paymentLogImageUrl',
+    'productImageUrl',
+    'sellerQrisUrl',
+  ]);
+  if (!allowedFields.has(field)) {
+    res.status(400).json({ error: 'Jenis aset upload tidak valid.' });
+    return;
+  }
+
+  const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl.trim() : '';
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    res.status(400).json({ error: 'Format file tidak didukung. Gunakan gambar PNG, JPG, WEBP, atau GIF.' });
+    return;
+  }
+
+  const base64Clean = match[2].replace(/\s+/g, '');
+  const buf = Buffer.from(base64Clean, 'base64');
+  if (buf.byteLength === 0 || buf.byteLength > 6 * 1024 * 1024) {
+    res.status(400).json({ error: 'Ukuran gambar maksimal 6 MB.' });
+    return;
+  }
+
+  const detectedExt = detectImageExtensionFromMagic(buf);
+  if (!detectedExt) {
+    res.status(400).json({ error: 'Isi file bukan gambar PNG/JPG/WEBP/GIF yang valid.' });
+    return;
+  }
+
+  const uploadsDir = getUploadedAssetsDir();
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+  const safeField = field.replace(/[^a-z0-9_-]/gi, '').toLowerCase();
+  const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
+  const savedName = `${safeField}-${hash}.${detectedExt}`;
+  const targetPath = path.resolve(uploadsDir, savedName);
+  if (!targetPath.startsWith(uploadsDir + path.sep)) {
+    res.status(400).json({ error: 'Path penyimpanan tidak valid.' });
+    return;
+  }
+
+  fs.writeFileSync(targetPath, buf);
+  const publicPath = `/api/bot/assets/${savedName}`;
+  const gData = ensureGuildData(store, guildId);
+
+  if (field === 'welcomeBackgroundUrl') {
+    gData.welcomeBackgroundUrl = publicPath;
+    clearWelcomeBgCache();
+  } else if (field === 'verifyBannerUrl') {
+    gData.verifyBannerUrl = publicPath;
+  } else if (field === 'ticketBannerUrl') {
+    gData.ticketBannerUrl = publicPath;
+  } else if (field === 'qrisImageUrl') {
+    gData.qrisImageUrl = publicPath;
+  } else if (field === 'paymentLogImageUrl') {
+    gData.paymentLogImageUrl = publicPath;
+  }
+
+  saveStore(store);
+  pushLog('system', `Gambar ${field} diunggah ke dashboard`, savedName);
+  triggerAutoPushIfEnabled();
+  res.json({ url: publicPath, guildData: gData });
+});
+
+app.use(express.json({ limit: '256kb' }));
+
+app.get('/api/bot/assets/:fileName', (req: Request, res: Response) => {
+  const fileName = String(req.params.fileName ?? '').trim();
+  if (!/^[a-zA-Z0-9._-]{3,120}$/.test(fileName)) {
+    res.status(400).json({ error: 'Nama file aset tidak valid.' });
+    return;
+  }
+  const uploadsDir = getUploadedAssetsDir();
+  const resolved = path.resolve(uploadsDir, fileName);
+  if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'File aset tidak ditemukan.' });
+    return;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  const contentType =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'image/jpeg'
+      : ext === '.gif'
+        ? 'image/gif'
+        : ext === '.webp'
+          ? 'image/webp'
+          : 'image/png';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(fs.readFileSync(resolved));
+});
+
+app.get('/api/bot/welcome-preview', async (_req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  const gData = guildId ? ensureGuildData(store, guildId) : null;
+  const bgUrl = (process.env.WELCOME_BACKGROUND_URL ?? '').trim() || gData?.welcomeBackgroundUrl || '';
+  const mockMember = {
+    displayName: 'MemberBaru',
+    user: {
+      username: 'MemberBaru',
+      displayAvatarURL: () =>
+        client?.user?.displayAvatarURL({ extension: 'png', size: 256 }) ??
+        'https://cdn.discordapp.com/embed/avatars/0.png',
+    },
+  } as unknown as GuildMember;
+
+  try {
+    const png = await renderWelcomeBannerBuffer(mockMember, bgUrl);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(png);
+  } catch {
+    res.status(500).json({ error: 'Gagal merender pratinjau welcome banner.' });
+  }
+});
+
+app.get('/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    botState,
+    connected: Boolean(client?.isReady() && botState === 'online'),
+    uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
+    wsPingMs: client?.isReady() ? Math.max(0, Math.round(client.ws.ping)) : null,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/bot/status', (req: Request, res: Response) => {
+  const requestedGuildId = typeof req.query.guildId === 'string' ? req.query.guildId.trim() : '';
+  const targetGuildId =
+    requestedGuildId && isValidSnowflakeId(requestedGuildId) && (client?.guilds.cache.has(requestedGuildId) || Object.prototype.hasOwnProperty.call(store.guilds, requestedGuildId))
+      ? requestedGuildId
+      : getPrimaryGuildId();
+  const guildData: GuildViennaData | null = targetGuildId
+    ? ensureGuildData(store, targetGuildId)
+    : null;
+
+  res.json({
+    status: buildStatusSnapshot(),
+    settings: store.settings,
+    commands: store.commands,
+    autoResponders: store.autoResponders,
+    logs: activityLogs,
+    guildData,
+    structureSnapshots: store.structureSnapshots ?? {},
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.get('/api/bot/guilds/structures', (_req: Request, res: Response) => {
+  const snapshots = Object.values(store.structureSnapshots ?? {}).sort(
+    (a, b) => b.scannedAt - a.scannedAt
+  );
+  const liveGuildIds = client?.isReady() ? [...client.guilds.cache.keys()] : [];
+  res.json({ snapshots, liveGuildIds });
+});
+
+app.post('/api/bot/guilds/:guildId/scan', async (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const guild = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  if (!guild) {
+    res.status(404).json({ error: 'Server tidak ditemukan atau bot sedang offline.' });
+    return;
+  }
+  try {
+    const snapshot = await performGuildStructureScan(guild, 'manual');
+    res.json({ snapshot });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memindai struktur server.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.delete('/api/bot/guilds/:guildId', (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const isLive = Boolean(client?.isReady() && client.guilds.cache.has(guildId));
+  if (isLive) {
+    res.status(400).json({ error: 'Server ini masih terhubung aktif. Keluarkan bot dari server Discord terlebih dahulu sebelum menghapus arsipnya.' });
+    return;
+  }
+  const hadGuild = Object.prototype.hasOwnProperty.call(store.guilds, guildId);
+  const hadSnapshot = Boolean(
+    store.structureSnapshots && Object.prototype.hasOwnProperty.call(store.structureSnapshots, guildId)
+  );
+  if (!hadGuild && !hadSnapshot) {
+    res.status(404).json({ error: 'Data server tidak ditemukan.' });
+    return;
+  }
+  const removedName = store.structureSnapshots?.[guildId]?.guildName ?? guildId;
+  if (hadGuild) delete store.guilds[guildId];
+  if (hadSnapshot && store.structureSnapshots) delete store.structureSnapshots[guildId];
+  saveStore(store);
+  pushLog('system', `Arsip server dihapus: ${removedName}`, `ID ${guildId}`);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, removedGuildId: guildId });
+});
+
+app.get('/api/bot/guilds/:guildId/structure/export', (req: Request, res: Response) => {
+  const guildId = String(req.params.guildId ?? '').trim();
+  if (!isValidSnowflakeId(guildId)) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const savedMap = store.structureSnapshots ?? {};
+  const snapshot = Object.prototype.hasOwnProperty.call(savedMap, guildId)
+    ? savedMap[guildId]
+    : null;
+  if (!snapshot) {
+    res.status(404).json({ error: 'Snapshot struktur server belum tersedia. Silakan scan server dulu.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="server-${guildId}-structure.json"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(JSON.stringify(snapshot, null, 2));
+});
+
+app.put('/api/bot/settings', (req: Request, res: Response) => {
+  const body = req.body as Partial<BotSettings>;
+  const prefix = typeof body.prefix === 'string' ? body.prefix.trim() : store.settings.prefix;
+  if (!prefix || prefix.length > 5 || /\s/.test(prefix)) {
+    res.status(400).json({ error: 'Prefix harus 1–5 karakter tanpa spasi.' });
+    return;
+  }
+
+  const presenceStatus =
+    body.presenceStatus && VALID_PRESENCE.includes(body.presenceStatus)
+      ? body.presenceStatus
+      : store.settings.presenceStatus;
+
+  const activityType =
+    body.activityType && VALID_ACTIVITY.includes(body.activityType)
+      ? body.activityType
+      : store.settings.activityType;
+
+  const activityText =
+    typeof body.activityText === 'string'
+      ? body.activityText.trim().slice(0, 80)
+      : store.settings.activityText;
+
+  const welcomeEnabled =
+    typeof body.welcomeEnabled === 'boolean'
+      ? body.welcomeEnabled
+      : store.settings.welcomeEnabled;
+
+  const welcomeChannelId =
+    body.welcomeChannelId !== undefined
+      ? isSnowflakeOrEmpty(body.welcomeChannelId)
+      : store.settings.welcomeChannelId;
+
+  if (welcomeChannelId === null) {
+    res.status(400).json({ error: 'Format Channel ID welcome tidak valid.' });
+    return;
+  }
+
+  const welcomeTitle =
+    typeof body.welcomeTitle === 'string'
+      ? body.welcomeTitle.trim().slice(0, 120)
+      : store.settings.welcomeTitle;
+
+  const welcomeMessage =
+    typeof body.welcomeMessage === 'string'
+      ? body.welcomeMessage.trim().slice(0, 1000)
+      : store.settings.welcomeMessage;
+
+  const autoKeepAlivePing =
+    typeof body.autoKeepAlivePing === 'boolean'
+      ? body.autoKeepAlivePing
+      : store.settings.autoKeepAlivePing;
+
+  const storeName =
+    typeof body.storeName === 'string' && body.storeName.trim()
+      ? body.storeName.trim().slice(0, 80)
+      : store.settings.storeName;
+
+  const paymentLogTitleTemplate =
+    typeof body.paymentLogTitleTemplate === 'string' && body.paymentLogTitleTemplate.trim()
+      ? body.paymentLogTitleTemplate.trim().slice(0, 150)
+      : store.settings.paymentLogTitleTemplate;
+
+  const paymentLogBodyTemplate =
+    typeof body.paymentLogBodyTemplate === 'string' && body.paymentLogBodyTemplate.trim()
+      ? body.paymentLogBodyTemplate.trim().slice(0, 1200)
+      : store.settings.paymentLogBodyTemplate;
+
+  const paymentLogFooterTemplate =
+    typeof body.paymentLogFooterTemplate === 'string'
+      ? body.paymentLogFooterTemplate.trim().slice(0, 150)
+      : store.settings.paymentLogFooterTemplate;
+
+  store = {
+    ...store,
+    settings: {
+      prefix,
+      presenceStatus,
+      activityType,
+      activityText,
+      welcomeEnabled,
+      welcomeChannelId,
+      welcomeTitle,
+      welcomeMessage,
+      autoKeepAlivePing,
+      storeName,
+      paymentLogTitleTemplate,
+      paymentLogBodyTemplate,
+      paymentLogFooterTemplate,
+    },
+  };
+  saveStore(store);
+  applyBotPresence();
+  pushLog('system', 'Konfigurasi bot diperbarui', `Prefix "${prefix}" · Status ${presenceStatus}`);
+  triggerAutoPushIfEnabled();
+  res.json({ settings: store.settings, status: buildStatusSnapshot() });
+});
+
+app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const body = req.body as Partial<{
+    adminRoleId: string;
+    modRoleId: string;
+    modLogChannelId: string;
+    orderChannelId: string;
+    welcomeChannelId: string;
+    inviterChannelId: string;
+    verifyChannelId: string;
+    verifyRoleId: string;
+    resetRoleId: string;
+    ticketPanelChannelId: string;
+    purchaseLogChannelId: string;
+    welcomeBackgroundUrl: string;
+    verifyBannerUrl: string;
+    ticketBannerUrl: string;
+    qrisImageUrl: string;
+    paymentLogImageUrl: string;
+  }>;
+
+  const fields: Array<[string, string | undefined, (v: string) => void]> = [
+    ['adminRoleId', body.adminRoleId, (v) => { gData.adminRoleId = v; }],
+    ['modRoleId', body.modRoleId, (v) => { gData.modRoleId = v; }],
+    ['modLogChannelId', body.modLogChannelId, (v) => { gData.modLogChannelId = v; }],
+    ['orderChannelId', body.orderChannelId, (v) => { gData.orderChannelId = v; }],
+    ['welcomeChannelId', body.welcomeChannelId, (v) => { gData.welcomeChannelId = v; }],
+    ['inviterChannelId', body.inviterChannelId, (v) => { gData.inviterChannelId = v; }],
+    ['verifyChannelId', body.verifyChannelId, (v) => { gData.verify.channelId = v; }],
+    ['verifyRoleId', body.verifyRoleId, (v) => { gData.verify.verifyRoleId = v; }],
+    ['resetRoleId', body.resetRoleId, (v) => { gData.verify.resetRoleId = v; }],
+    ['ticketPanelChannelId', body.ticketPanelChannelId, (v) => { gData.ticket.panelChannelId = v; }],
+    ['purchaseLogChannelId', body.purchaseLogChannelId, (v) => { gData.ticket.purchaseLogChannelId = v; }],
+  ];
+
+  for (const [name, rawVal, apply] of fields) {
+    if (rawVal === undefined) continue;
+    const valid = isSnowflakeOrEmpty(rawVal);
+    if (valid === null) {
+      res.status(400).json({ error: `Format ID untuk ${name} harus berupa angka Discord ID (17–22 digit) atau kosong.` });
+      return;
+    }
+    apply(valid);
+  }
+
+  const prevWelcomeBg = gData.welcomeBackgroundUrl;
+  const urlFields: Array<[string, string | undefined, (v: string) => void]> = [
+    ['welcomeBackgroundUrl', body.welcomeBackgroundUrl, (v) => { gData.welcomeBackgroundUrl = v; }],
+    ['verifyBannerUrl', body.verifyBannerUrl, (v) => { gData.verifyBannerUrl = v; }],
+    ['ticketBannerUrl', body.ticketBannerUrl, (v) => { gData.ticketBannerUrl = v; }],
+    ['qrisImageUrl', body.qrisImageUrl, (v) => { gData.qrisImageUrl = v; }],
+    ['paymentLogImageUrl', body.paymentLogImageUrl, (v) => { gData.paymentLogImageUrl = v; }],
+  ];
+
+  for (const [name, rawUrl, apply] of urlFields) {
+    if (rawUrl === undefined) continue;
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmed) {
+      apply('');
+      continue;
+    }
+    if (isLocalUploadedAssetPath(trimmed)) {
+      apply(trimmed);
+      continue;
+    }
+    if (!isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: `URL ${name} harus berupa tautan HTTPS publik yang valid atau gambar hasil upload.` });
+      return;
+    }
+    const resolved = await resolveImageOrPinterestUrl(trimmed);
+    if (!resolved.ok) {
+      res.status(400).json({ error: `${name}: ${resolved.error ?? 'URL gambar tidak dapat dimuat.'}` });
+      return;
+    }
+    apply(trimmed);
+  }
+
+  if (body.welcomeBackgroundUrl !== undefined && gData.welcomeBackgroundUrl !== prevWelcomeBg) {
+    clearWelcomeBgCache();
+    if (gData.welcomeBackgroundUrl) {
+      const warmed = await fetchCachedImageAttachment(
+        gData.welcomeBackgroundUrl,
+        'welcome-bg',
+        'welcome-bg'
+      );
+      if (!warmed) {
+        gData.welcomeBackgroundUrl = prevWelcomeBg;
+        res.status(400).json({
+          error:
+            'welcomeBackgroundUrl: Gambar background tidak dapat dimuat (link Discord CDN mungkin sudah kedaluwarsa atau terhapus). Gunakan link gambar baru atau unggah langsung lewat tombol Upload Gambar.',
+        });
+        return;
+      }
+    }
+  }
+
+  saveStore(store);
+  pushLog('system', 'Konfigurasi Guard Sistem Linux Store diperbarui', `Server ${guildId}`);
+  triggerAutoPushIfEnabled();
+  res.json({ guildData: gData });
+});
+
+app.post('/api/bot/products', async (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const body = req.body as Partial<ManualProduct> & { publishNow?: boolean };
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+  if (!name) {
+    res.status(400).json({ error: 'Nama produk wajib diisi.' });
+    return;
+  }
+
+  const priceNum = typeof body.price === 'number' ? body.price : Number(String(body.price ?? '').replace(/[^\d]/g, ''));
+  if (!Number.isFinite(priceNum) || priceNum < 0) {
+    res.status(400).json({ error: 'Harga produk harus berupa angka >= 0.' });
+    return;
+  }
+  const price = Math.round(priceNum);
+
+  const description = typeof body.description === 'string' ? body.description.trim().slice(0, 1800) : '';
+  if (!description) {
+    res.status(400).json({ error: 'Deskripsi / daftar fitur produk wajib diisi.' });
+    return;
+  }
+
+  const rawCode = typeof body.code === 'string' ? body.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20) : '';
+  const code = rawCode || `PRD-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  if (gData.products.some((p) => p.code.toUpperCase() === code)) {
+    res.status(400).json({ error: `Kode produk "${code}" sudah digunakan.` });
+    return;
+  }
+
+  const channelId = isSnowflakeOrEmpty(body.channelId ?? '');
+  if (channelId === null) {
+    res.status(400).json({ error: 'Channel tujuan produk tidak valid.' });
+    return;
+  }
+
+  const rawImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim() : '';
+  let imageUrl = '';
+  if (rawImageUrl) {
+    const resolved = await resolveImageOrPinterestUrl(rawImageUrl);
+    if (!resolved.ok) {
+      res.status(400).json({ error: resolved.error ?? 'URL gambar produk tidak valid (harus HTTPS).' });
+      return;
+    }
+    imageUrl = resolved.imageUrl ?? rawImageUrl;
+  }
+
+  const rawSellerQrisUrl = typeof body.sellerQrisUrl === 'string' ? body.sellerQrisUrl.trim() : '';
+  let sellerQrisUrl = '';
+  if (rawSellerQrisUrl) {
+    if (isLocalUploadedAssetPath(rawSellerQrisUrl)) {
+      sellerQrisUrl = rawSellerQrisUrl;
+    } else {
+      const resolved = await resolveImageOrPinterestUrl(rawSellerQrisUrl);
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error ?? 'URL QRIS penanggung jawab tidak valid (harus HTTPS atau upload langsung).' });
+        return;
+      }
+      sellerQrisUrl = resolved.imageUrl ?? rawSellerQrisUrl;
+    }
+  }
+
+  const footer =
+    typeof body.footer === 'string' && body.footer.trim()
+      ? body.footer.trim().slice(0, 120)
+      : 'Powered by Guard Sistem Linux Store • Support Server';
+
+  const rawSellerUserId =
+    typeof body.sellerUserId === 'string' && body.sellerUserId.trim()
+      ? isSnowflakeOrEmpty(body.sellerUserId)
+      : '';
+  if (rawSellerUserId === null) {
+    res.status(400).json({ error: 'Seller User ID tidak valid (harus Discord User ID 17–22 digit).' });
+    return;
+  }
+
+  let sellerName = sanitizeSellerName(typeof body.sellerName === 'string' ? body.sellerName : '');
+  let sellerUserId = rawSellerUserId || undefined;
+  if ((sellerName || sellerUserId) && client?.isReady()) {
+    const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+    if (guild) {
+      const resolved = await resolveSellerMember(guild, sellerName, sellerUserId);
+      sellerName = resolved.displayName || sellerName;
+      sellerUserId = resolved.userId ?? sellerUserId;
+    }
+  }
+
+  const now = Date.now();
+  const product: ManualProduct = {
+    id: `prod-${crypto.randomUUID().slice(0, 8)}`,
+    code,
+    name,
+    price,
+    description,
+    imageUrl,
+    channelId,
+    footer,
+    ...(sellerName ? { sellerName } : {}),
+    ...(sellerUserId ? { sellerUserId } : {}),
+    ...(sellerQrisUrl ? { sellerQrisUrl } : {}),
+    messageId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  gData.products.unshift(product);
+  saveStore(store);
+  pushLog(
+    'system',
+    `Produk manual ditambahkan: ${name} [${code}]${sellerName ? ` (PJ: ${sellerName})` : ''}`,
+    `Rp ${price.toLocaleString('id-ID')}`
+  );
+
+  let published = false;
+  let publishError: string | null = null;
+  if (body.publishNow) {
+    if (!channelId) {
+      publishError = 'Pilih channel tujuan terlebih dahulu untuk mengirim kartu produk.';
+    } else if (!client?.isReady()) {
+      publishError = 'Produk tersimpan, tetapi bot belum online untuk mengirim ke Discord.';
+    } else {
+      const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+      if (!guild) {
+        publishError = 'Server Discord tidak ditemukan.';
+      } else {
+        try {
+          await publishManualProductCard({
+            client,
+            guild,
+            store,
+            gData,
+            product,
+            channelId,
+            ctx: runtimeCtx,
+          });
+          published = true;
+        } catch (err) {
+          publishError = err instanceof Error ? err.message : 'Gagal mengirim kartu produk ke channel.';
+        }
+      }
+    }
+  }
+
+  triggerAutoPushIfEnabled();
+  res.status(201).json({
+    product,
+    products: gData.products,
+    published,
+    publishError,
+  });
+});
+
+app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const existing = gData.products.find((p) => p.id === req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    return;
+  }
+
+  const body = req.body as Partial<ManualProduct>;
+  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 100) : existing.name;
+  const priceNum =
+    body.price !== undefined
+      ? typeof body.price === 'number'
+        ? body.price
+        : Number(String(body.price).replace(/[^\d]/g, ''))
+      : existing.price;
+  if (!Number.isFinite(priceNum) || priceNum < 0) {
+    res.status(400).json({ error: 'Harga produk harus berupa angka >= 0.' });
+    return;
+  }
+  const description =
+    typeof body.description === 'string' && body.description.trim()
+      ? body.description.trim().slice(0, 1800)
+      : existing.description;
+
+  const rawCode =
+    typeof body.code === 'string'
+      ? body.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20)
+      : existing.code;
+  const code = rawCode || existing.code;
+  if (gData.products.some((p) => p.id !== existing.id && p.code.toUpperCase() === code)) {
+    res.status(400).json({ error: `Kode produk "${code}" sudah digunakan produk lain.` });
+    return;
+  }
+
+  const channelId =
+    body.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : existing.channelId;
+  if (channelId === null) {
+    res.status(400).json({ error: 'Channel tujuan produk tidak valid.' });
+    return;
+  }
+
+  let imageUrl = existing.imageUrl;
+  if (typeof body.imageUrl === 'string') {
+    const raw = body.imageUrl.trim();
+    if (!raw) {
+      imageUrl = '';
+    } else {
+      const resolved = await resolveImageOrPinterestUrl(raw);
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error ?? 'URL gambar tidak valid.' });
+        return;
+      }
+      imageUrl = resolved.imageUrl ?? raw;
+    }
+  }
+
+  if (typeof body.sellerQrisUrl === 'string') {
+    const rawQris = body.sellerQrisUrl.trim();
+    if (!rawQris) {
+      delete existing.sellerQrisUrl;
+    } else if (isLocalUploadedAssetPath(rawQris)) {
+      existing.sellerQrisUrl = rawQris;
+    } else {
+      const resolved = await resolveImageOrPinterestUrl(rawQris);
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error ?? 'URL QRIS penanggung jawab tidak valid.' });
+        return;
+      }
+      existing.sellerQrisUrl = resolved.imageUrl ?? rawQris;
+    }
+  }
+
+  if (body.sellerName !== undefined || body.sellerUserId !== undefined) {
+    const rawSellerUserId =
+      body.sellerUserId !== undefined ? isSnowflakeOrEmpty(body.sellerUserId) : '';
+    if (rawSellerUserId === null) {
+      res.status(400).json({ error: 'Seller User ID tidak valid (harus Discord User ID 17–22 digit).' });
+      return;
+    }
+
+    let nextSellerName =
+      body.sellerName !== undefined
+        ? sanitizeSellerName(typeof body.sellerName === 'string' ? body.sellerName : '')
+        : existing.sellerName ?? '';
+    let nextSellerUserId: string | undefined = rawSellerUserId || undefined;
+
+    if (!nextSellerName && !nextSellerUserId) {
+      delete existing.sellerName;
+      delete existing.sellerUserId;
+    } else {
+      if (client?.isReady()) {
+        const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+        if (guild) {
+          const resolved = await resolveSellerMember(guild, nextSellerName, nextSellerUserId);
+          nextSellerName = resolved.displayName || nextSellerName;
+          nextSellerUserId = resolved.userId ?? nextSellerUserId;
+        }
+      }
+      if (nextSellerName) {
+        existing.sellerName = nextSellerName;
+      } else {
+        delete existing.sellerName;
+      }
+      if (nextSellerUserId) {
+        existing.sellerUserId = nextSellerUserId;
+      } else {
+        delete existing.sellerUserId;
+      }
+    }
+  }
+
+  existing.name = name;
+  existing.code = code;
+  existing.price = Math.round(priceNum);
+  existing.description = description;
+  existing.channelId = channelId;
+  existing.imageUrl = imageUrl;
+  existing.footer =
+    typeof body.footer === 'string' && body.footer.trim()
+      ? body.footer.trim().slice(0, 120)
+      : existing.footer;
+  existing.updatedAt = Date.now();
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+
+  res.json({ product: existing, products: gData.products });
+});
+
+app.post('/api/bot/products/:id/publish', async (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+  if (!client?.isReady()) {
+    res.status(400).json({ error: 'Bot belum terhubung ke Discord Gateway.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const product = gData.products.find((p) => p.id === req.params.id);
+  if (!product) {
+    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    return;
+  }
+
+  const bodyChannel = typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : '';
+  const targetChannelId = bodyChannel || product.channelId;
+  if (!/^\d{17,22}$/.test(targetChannelId)) {
+    res.status(400).json({ error: 'Pilih channel Discord tujuan yang valid sebelum mengirim produk.' });
+    return;
+  }
+
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+
+  try {
+    const result = await publishManualProductCard({
+      client,
+      guild,
+      store,
+      gData,
+      product,
+      channelId: targetChannelId,
+      ctx: runtimeCtx,
+    });
+    res.json({ ok: true, ...result, product, products: gData.products });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim produk ke channel Discord.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
+  const guildId = getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const idx = gData.products.findIndex((p) => p.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    return;
+  }
+  const [removed] = gData.products.splice(idx, 1);
+  saveStore(store);
+  pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus`, 'Dihapus dari katalog');
+  triggerAutoPushIfEnabled();
+  res.json({ products: gData.products });
+});
+
+app.put('/api/bot/automod', (req: Request, res: Response) => {
+  const body = req.body as Partial<AutoModConfig> & { guildId?: string };
+  const requestedGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : '';
+  const guildId =
+    requestedGuildId && isValidSnowflakeId(requestedGuildId) && (client?.guilds.cache.has(requestedGuildId) || Object.prototype.hasOwnProperty.call(store.guilds, requestedGuildId))
+      ? requestedGuildId
+      : getPrimaryGuildId();
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+
+  if (typeof body.antiSpam === 'boolean') gData.autoMod.antiSpam = body.antiSpam;
+  if (typeof body.antiLink === 'boolean') gData.autoMod.antiLink = body.antiLink;
+  if (typeof body.mentionSpam === 'boolean') gData.autoMod.mentionSpam = body.mentionSpam;
+  if (typeof body.inviteFilter === 'boolean') gData.autoMod.inviteFilter = body.inviteFilter;
+  if (typeof body.antiPhishing === 'boolean') gData.autoMod.antiPhishing = body.antiPhishing;
+  if (typeof body.antiPorn === 'boolean') gData.autoMod.antiPorn = body.antiPorn;
+  if (typeof body.antiImageSpam === 'boolean') gData.autoMod.antiImageSpam = body.antiImageSpam;
+  if (typeof body.autoEscalate === 'boolean') gData.autoMod.autoEscalate = body.autoEscalate;
+  if (body.allowedDomains !== undefined) {
+    gData.autoMod.allowedDomains = normalizeDomainList(body.allowedDomains);
+  }
+  if (body.blockedDomains !== undefined) {
+    gData.autoMod.blockedDomains = normalizeDomainList(body.blockedDomains);
+  }
+
+  if (body.punishments && typeof body.punishments === 'object') {
+    const keys: AutoModRuleKey[] = [
+      'antiSpam',
+      'antiLink',
+      'mentionSpam',
+      'inviteFilter',
+      'antiPhishing',
+      'antiPorn',
+      'antiImageSpam',
+    ];
+    for (const key of keys) {
+      const val = body.punishments[key];
+      if (val && VALID_PUNISHMENTS.includes(val)) {
+        gData.autoMod.punishments[key] = val;
+      }
+    }
+  }
+
+  saveStore(store);
+  pushLog('mod', 'Pengaturan AutoMod diperbarui', `Server ${guildId}`);
+  triggerAutoPushIfEnabled();
+  res.json({ autoMod: gData.autoMod });
+});
+
+app.post('/api/bot/commands', (req: Request, res: Response) => {
+  const body = req.body as Partial<CustomCommand>;
+  const trigger = typeof body.trigger === 'string' ? body.trigger.trim().toLowerCase() : '';
+  if (!/^[a-z0-9_-]{1,32}$/.test(trigger)) {
+    res.status(400).json({ error: 'Nama command hanya boleh huruf kecil, angka, "-" atau "_" (1–32 karakter).' });
+    return;
+  }
+  if (trigger === 'ping' || trigger === 'help' || trigger === 'hapus') {
+    res.status(400).json({ error: 'Nama command tersebut sudah dipakai oleh perintah bawaan.' });
+    return;
+  }
+  if (store.commands.some((c) => c.trigger === trigger)) {
+    res.status(400).json({ error: `Command "${trigger}" sudah ada.` });
+    return;
+  }
+
+  const responseText = typeof body.response === 'string' ? body.response.trim() : '';
+  if (!responseText || responseText.length > 1800) {
+    res.status(400).json({ error: 'Balasan command wajib diisi (maks 1800 karakter).' });
+    return;
+  }
+
+  const description =
+    typeof body.description === 'string' && body.description.trim()
+      ? body.description.trim().slice(0, 120)
+      : 'Custom command server';
+
+  const embedColor =
+    typeof body.embedColor === 'string' && isValidHex(body.embedColor)
+      ? body.embedColor
+      : '#4F46E5';
+
+  const newCmd: CustomCommand = {
+    id: `cmd-${crypto.randomUUID().slice(0, 8)}`,
+    trigger,
+    description,
+    response: responseText,
+    isEmbed: Boolean(body.isEmbed),
+    embedColor,
+    enabled: body.enabled !== false,
+    usageCount: 0,
+  };
+
+  store = { ...store, commands: [newCmd, ...store.commands] };
+  saveStore(store);
+  pushLog('system', `Command ${store.settings.prefix}${trigger} ditambahkan`, description);
+  triggerAutoPushIfEnabled();
+  res.status(201).json({ command: newCmd, commands: store.commands });
+});
+
+app.patch('/api/bot/commands/:id', (req: Request, res: Response) => {
+  const id = req.params.id;
+  const idx = store.commands.findIndex((c) => c.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Command tidak ditemukan.' });
+    return;
+  }
+
+  const existing = store.commands[idx];
+  const body = req.body as Partial<CustomCommand>;
+  const updated: CustomCommand = {
+    ...existing,
+    description:
+      typeof body.description === 'string' && body.description.trim()
+        ? body.description.trim().slice(0, 120)
+        : existing.description,
+    response:
+      typeof body.response === 'string' && body.response.trim()
+        ? body.response.trim().slice(0, 1800)
+        : existing.response,
+    isEmbed: typeof body.isEmbed === 'boolean' ? body.isEmbed : existing.isEmbed,
+    embedColor:
+      typeof body.embedColor === 'string' && isValidHex(body.embedColor)
+        ? body.embedColor
+        : existing.embedColor,
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+  };
+
+  const nextCommands = [...store.commands];
+  nextCommands[idx] = updated;
+  store = { ...store, commands: nextCommands };
+  saveStore(store);
+  res.json({ command: updated, commands: store.commands });
+});
+
+app.delete('/api/bot/commands/:id', (req: Request, res: Response) => {
+  const id = req.params.id;
+  const target = store.commands.find((c) => c.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Command tidak ditemukan.' });
+    return;
+  }
+  store = { ...store, commands: store.commands.filter((c) => c.id !== id) };
+  saveStore(store);
+  pushLog('system', `Command ${store.settings.prefix}${target.trigger} dihapus`, 'Dihapus dari daftar aktif');
+  triggerAutoPushIfEnabled();
+  res.json({ commands: store.commands });
+});
+
+app.post('/api/bot/responders', (req: Request, res: Response) => {
+  const body = req.body as Partial<AutoResponderRule>;
+  const keyword = typeof body.keyword === 'string' ? body.keyword.trim() : '';
+  if (!keyword || keyword.length > 80) {
+    res.status(400).json({ error: 'Kata kunci wajib diisi (maks 80 karakter).' });
+    return;
+  }
+  if (store.autoResponders.some((r) => r.keyword.trim().toLowerCase() === keyword.toLowerCase())) {
+    res.status(400).json({ error: `Kata kunci auto-reply "${keyword}" sudah ada.` });
+    return;
+  }
+
+  const reply = typeof body.reply === 'string' ? body.reply.trim() : '';
+  if (!reply || reply.length > 1500) {
+    res.status(400).json({ error: 'Balasan otomatis wajib diisi (maks 1500 karakter).' });
+    return;
+  }
+
+  const matchType =
+    body.matchType && VALID_MATCH_TYPES.includes(body.matchType)
+      ? body.matchType
+      : 'contains';
+
+  const rule: AutoResponderRule = {
+    id: `ar-${crypto.randomUUID().slice(0, 8)}`,
+    keyword,
+    matchType,
+    reply,
+    enabled: body.enabled !== false,
+    hitCount: 0,
+  };
+
+  store = { ...store, autoResponders: [rule, ...store.autoResponders] };
+  saveStore(store);
+  pushLog('system', `Auto-reply "${keyword}" ditambahkan`, `Mode ${matchType}`);
+  triggerAutoPushIfEnabled();
+  res.status(201).json({ rule, autoResponders: store.autoResponders });
+});
+
+app.patch('/api/bot/responders/:id', (req: Request, res: Response) => {
+  const id = req.params.id;
+  const idx = store.autoResponders.findIndex((r) => r.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Aturan auto-reply tidak ditemukan.' });
+    return;
+  }
+  const existing = store.autoResponders[idx];
+  const body = req.body as Partial<AutoResponderRule>;
+  const updated: AutoResponderRule = {
+    ...existing,
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+    reply:
+      typeof body.reply === 'string' && body.reply.trim()
+        ? body.reply.trim().slice(0, 1500)
+        : existing.reply,
+    matchType:
+      body.matchType && VALID_MATCH_TYPES.includes(body.matchType)
+        ? body.matchType
+        : existing.matchType,
+  };
+
+  const next = [...store.autoResponders];
+  next[idx] = updated;
+  store = { ...store, autoResponders: next };
+  saveStore(store);
+  res.json({ rule: updated, autoResponders: store.autoResponders });
+});
+
+app.delete('/api/bot/responders/:id', (req: Request, res: Response) => {
+  const id = req.params.id;
+  const target = store.autoResponders.find((r) => r.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Aturan auto-reply tidak ditemukan.' });
+    return;
+  }
+  store = {
+    ...store,
+    autoResponders: store.autoResponders.filter((r) => r.id !== id),
+  };
+  saveStore(store);
+  pushLog('system', `Auto-reply "${target.keyword}" dihapus`, 'Dihapus dari aturan');
+  res.json({ autoResponders: store.autoResponders });
+});
+
+app.post('/api/bot/announce', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(400).json({ error: 'Bot belum terhubung ke Discord Gateway.' });
+    return;
+  }
+
+  const body = req.body as {
+    channelId?: unknown;
+    title?: unknown;
+    message?: unknown;
+    asEmbed?: unknown;
+    embedColor?: unknown;
+  };
+
+  const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
+  if (!/^\d{17,22}$/.test(channelId)) {
+    res.status(400).json({ error: 'Pilih channel tujuan yang valid.' });
+    return;
+  }
+
+  const messageText = typeof body.message === 'string' ? body.message.trim() : '';
+  if (!messageText || messageText.length > 1800) {
+    res.status(400).json({ error: 'Isi pesan pengumuman wajib diisi (maks 1800 karakter).' });
+    return;
+  }
+
+  const channel = client.channels.cache.get(channelId);
+  if (!channel || !channel.isTextBased() || channel.isDMBased()) {
+    res.status(404).json({ error: 'Channel tidak ditemukan di server yang terhubung.' });
+    return;
+  }
+
+  try {
+    if (body.asEmbed) {
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+      const color =
+        typeof body.embedColor === 'string' && isValidHex(body.embedColor)
+          ? parseHexColor(body.embedColor)
+          : 0x4f46e5;
+      const embed = new EmbedBuilder().setColor(color).setDescription(messageText).setTimestamp();
+      if (title) embed.setTitle(title);
+      await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    } else {
+      await channel.send({ content: messageText, allowedMentions: { parse: [] } });
+    }
+    pushLog('system', `Pengumuman dikirim ke #${'name' in channel ? channel.name : channelId}`, messageText.slice(0, 80));
+    res.json({ ok: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim pengumuman ke channel.';
+    pushLog('error', 'Pengumuman gagal dikirim', msg);
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/reconnect', async (_req: Request, res: Response) => {
+  pushLog('system', 'Reconnect manual diminta dari dashboard', 'Memulai ulang sesi Discord Gateway');
+  await startDiscordBot(false);
+  res.json({ status: buildStatusSnapshot() });
+});
+
+app.post('/api/bot/test-command', (req: Request, res: Response) => {
+  const body = req.body as { input?: unknown };
+  const input = typeof body.input === 'string' ? body.input.trim() : '';
+  if (!input || input.length > 300) {
+    res.status(400).json({ error: 'Masukkan simulasi pesan (1–300 karakter).' });
+    return;
+  }
+
+  const prefix = store.settings.prefix;
+  if (input.startsWith(prefix)) {
+    const withoutPrefix = input.slice(prefix.length).trim();
+    const [rawTrigger] = withoutPrefix.split(/\s+/);
+    const trigger = (rawTrigger ?? '').toLowerCase();
+
+    if (trigger === 'ping') {
+      res.json({
+        matched: true,
+        source: 'builtin',
+        reply: `Pong! Bot dalam kondisi siap (${botState}).`,
+        isEmbed: false,
+      });
+      return;
+    }
+
+    if (trigger === 'help') {
+      const active = store.commands
+        .filter((c) => c.enabled)
+        .map((c) => `${prefix}${c.trigger}`)
+        .join(', ');
+      res.json({
+        matched: true,
+        source: 'builtin',
+        reply: `Guard Sistem Linux Store Slash Commands aktif · Custom: ${active || 'tidak ada'}`,
+        isEmbed: false,
+      });
+      return;
+    }
+
+    const found = store.commands.find(
+      (c) => c.enabled && c.trigger.toLowerCase() === trigger
+    );
+    if (found) {
+      res.json({
+        matched: true,
+        source: 'custom_command',
+        reply: found.response,
+        isEmbed: found.isEmbed,
+        embedColor: found.embedColor,
+      });
+      return;
+    }
+  }
+
+  const lowered = input.toLowerCase();
+  const matchedRule = store.autoResponders.find((r) => {
+    if (!r.enabled) return false;
+    const kw = r.keyword.trim().toLowerCase();
+    return (
+      (r.matchType === 'exact' && lowered === kw) ||
+      (r.matchType === 'startsWith' && lowered.startsWith(kw)) ||
+      (r.matchType === 'contains' && lowered.includes(kw))
+    );
+  });
+
+  if (matchedRule) {
+    res.json({
+      matched: true,
+      source: 'auto_responder',
+      reply: matchedRule.reply,
+      isEmbed: false,
+    });
+    return;
+  }
+
+  res.json({
+    matched: false,
+    source: null,
+    reply: 'Tidak ada command atau auto-reply yang cocok untuk pesan ini.',
+    isEmbed: false,
+  });
+});
+
+app.get('/api/bot/export-config', (_req: Request, res: Response) => {
+  const bundle = buildExportBundle(store, getPrimaryGuildId());
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="vienna-update.json"');
+  res.send(JSON.stringify(bundle, null, 2));
+});
+
+app.post('/api/bot/import-update', async (req: Request, res: Response) => {
+  const body = req.body as { fileName?: unknown; content?: unknown };
+  const fileName = typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 120) : '';
+  const content = typeof body.content === 'string' ? body.content : '';
+
+  if (!fileName) {
+    res.status(400).json({ error: 'Nama file wajib disertakan.' });
+    return;
+  }
+  if (!content.trim() || content.length > 200_000) {
+    res.status(400).json({ error: 'Isi file kosong atau melebihi batas 200 KB.' });
+    return;
+  }
+
+  try {
+    const summary = applyDeclarativeUpdate(fileName, content, store, getPrimaryGuildId());
+    applyBotPresence();
+    if (client?.isReady()) {
+      await refreshSavedPanelsOnStartup(client, runtimeCtx);
+    }
+    pushLog(
+      'system',
+      `Update file ${fileName} diterapkan (${summary.format})`,
+      `${summary.updatedSettingsCount} setting, ${summary.updatedGuildFieldsCount} field server, ${summary.upsertedCommandsCount} command, ${summary.upsertedRespondersCount} auto-reply`
+    );
+    triggerAutoPushIfEnabled();
+    res.json({ summary });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memproses file update.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+// ========================================
+// BRIDGE 2 ARAH (AI STUDIO <-> VERCEL)
+// ========================================
+
+app.get('/api/bridge/status', (req: Request, res: Response) => {
+  res.json({ bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)) });
+});
+
+app.put('/api/bridge/config', (req: Request, res: Response) => {
+  const cfg = ensureBridgeConfig(store);
+  const body = req.body as Partial<{
+    enabled: boolean;
+    vercelAppUrl: string;
+    deployHookUrl: string;
+    autoSyncOnChange: boolean;
+    syncSecret: string;
+  }>;
+
+  if (typeof body.vercelAppUrl === 'string') {
+    const trimmed = body.vercelAppUrl.trim();
+    if (trimmed && !isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: 'URL Vercel harus berupa tautan HTTPS publik yang valid.' });
+      return;
+    }
+    cfg.vercelAppUrl = trimmed ? isSafeHttpsUrl(trimmed)!.origin : '';
+  }
+
+  if (typeof body.deployHookUrl === 'string') {
+    const trimmed = body.deployHookUrl.trim();
+    if (trimmed && !isSafeHttpsUrl(trimmed)) {
+      res.status(400).json({ error: 'Deploy Hook URL harus berupa tautan HTTPS publik yang valid.' });
+      return;
+    }
+    cfg.deployHookUrl = trimmed;
+  }
+
+  if (typeof body.enabled === 'boolean') {
+    cfg.enabled = body.enabled;
+  }
+  if (typeof body.autoSyncOnChange === 'boolean') {
+    cfg.autoSyncOnChange = body.autoSyncOnChange;
+  }
+  if (typeof body.syncSecret === 'string' && body.syncSecret.trim()) {
+    const secretVal = body.syncSecret.trim();
+    if (secretVal.length < 16 || secretVal.length > 128) {
+      res.status(400).json({ error: 'Sync Secret harus antara 16 hingga 128 karakter.' });
+      return;
+    }
+    cfg.syncSecret = secretVal;
+  }
+
+  saveStore(store);
+  pushLog('system', 'Konfigurasi koneksi AI Studio ↔ Vercel disimpan', cfg.vercelAppUrl || 'Belum diisi');
+  res.json({ bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)) });
+});
+
+app.post('/api/bridge/rotate-secret', (req: Request, res: Response) => {
+  const cfg = ensureBridgeConfig(store);
+  const generated = crypto.randomBytes(24).toString('hex');
+  cfg.syncSecret = generated;
+  saveStore(store);
+  pushLog('system', 'Sync Secret baru dibuat untuk bridge Vercel', 'Salin ke VERCEL_SYNC_SECRET');
+  res.json({
+    syncSecret: generated,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/test', async (req: Request, res: Response) => {
+  const result = await testVercelConnection(store, pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/push', async (req: Request, res: Response) => {
+  const result = await pushToVercel(store, getPrimaryGuildId(), pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/pull', async (req: Request, res: Response) => {
+  const result = await pullFromVercel(store, getPrimaryGuildId(), pushLog);
+  if (result.ok && result.summary) {
+    applyBotPresence();
+    if (client?.isReady()) {
+      await refreshSavedPanelsOnStartup(client, runtimeCtx);
+    }
+  }
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.post('/api/bridge/deploy', async (req: Request, res: Response) => {
+  const result = await triggerVercelDeployHook(store, pushLog);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+  });
+});
+
+app.get('/api/bridge/webhook', (req: Request, res: Response) => {
+  const expected = getEffectiveSyncSecret(store);
+  const provided = req.get('x-vienna-sync-secret');
+  if (!verifyBridgeSecret(provided, expected)) {
+    res.status(401).json({ error: 'Secret sinkronisasi AI Studio ↔ Vercel tidak valid.' });
+    return;
+  }
+  const primaryGuildId = getPrimaryGuildId();
+  res.json({
+    ok: true,
+    source: 'aistudio',
+    botStatus: buildStatusSnapshot(),
+    snapshot: buildBridgeSnapshot(store, primaryGuildId),
+  });
+});
+
+app.post('/api/bridge/webhook', async (req: Request, res: Response) => {
+  const expected = getEffectiveSyncSecret(store);
+  const provided = req.get('x-vienna-sync-secret');
+  if (!verifyBridgeSecret(provided, expected)) {
+    res.status(401).json({ error: 'Secret sinkronisasi AI Studio ↔ Vercel tidak valid.' });
+    return;
+  }
+
+  const body = req.body as { action?: unknown; snapshot?: unknown; fileName?: unknown; content?: unknown };
+  const action = typeof body.action === 'string' ? body.action : 'push_to_aistudio';
+  const primaryGuildId = getPrimaryGuildId();
+
+  if (action === 'ping') {
+    res.json({ ok: true, source: 'aistudio', botState, connected: Boolean(client?.isReady()) });
+    return;
+  }
+
+  if (action === 'reconnect') {
+    await startDiscordBot(false);
+    res.json({ ok: true, status: buildStatusSnapshot() });
+    return;
+  }
+
+  try {
+    const fileName = typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim() : 'vercel-webhook.json';
+    const rawContent =
+      typeof body.content === 'string' && body.content.trim()
+        ? body.content
+        : body.snapshot && typeof body.snapshot === 'object'
+          ? JSON.stringify(body.snapshot)
+          : '';
+
+    if (!rawContent) {
+      res.json({
+        ok: true,
+        snapshot: buildBridgeSnapshot(store, primaryGuildId),
+      });
+      return;
+    }
+
+    const summary = applyDeclarativeUpdate(fileName, rawContent, store, primaryGuildId);
+    applyBotPresence();
+    if (client?.isReady()) {
+      await refreshSavedPanelsOnStartup(client, runtimeCtx);
+    }
+
+    const cfg = ensureBridgeConfig(store);
+    cfg.lastSyncAt = Date.now();
+    cfg.lastSyncDirection = 'pull';
+    cfg.lastSyncStatus = 'ok';
+    cfg.lastSyncMessage = `Webhook Vercel → AI Studio (${summary.updatedSettingsCount} setting, ${summary.updatedGuildFieldsCount} field)`;
+    saveStore(store);
+
+    pushLog('system', 'Sinkronisasi masuk Vercel → AI Studio berhasil', cfg.lastSyncMessage);
+    res.json({
+      ok: true,
+      summary,
+      snapshot: buildBridgeSnapshot(store, primaryGuildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memproses webhook dari Vercel.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+// Voice & Music Player REST routes
+const persistMusic247 = (guildId: string) => (enabled: boolean, voiceChannelId: string, textChannelId: string | null) => {
+  const target = ensureGuildData(store, guildId);
+  target.music247 = { enabled, voiceChannelId, textChannelId };
+  saveStore(store);
+};
+
+function getConnectedMusicGuildSummaries() {
+  const sessionByGuild = new Map(getAllMusicSnapshots().map((s) => [s.guildId, s]));
+  const availableGuilds: Array<{
+    id: string;
+    name: string;
+    voiceConnected: boolean;
+    voiceChannelId: string | null;
+    voiceChannelName: string | null;
+  }> = [];
+  const activeGuilds: Array<{
+    guildId: string;
+    guildName: string;
+    voiceChannelId: string;
+    voiceChannelName: string;
+    state: 'idle' | 'playing' | 'paused' | 'buffering';
+    nowPlayingTitle: string | null;
+  }> = [];
+
+  if (client?.isReady()) {
+    for (const g of client.guilds.cache.values()) {
+      const snap = sessionByGuild.get(g.id);
+      const liveVoiceChId = snap?.voiceChannelId ?? g.members.me?.voice?.channelId ?? null;
+      const liveVoiceChName =
+        snap?.voiceChannelName ??
+        (liveVoiceChId ? g.channels.cache.get(liveVoiceChId)?.name ?? null : null);
+      const voiceConnected = Boolean(snap?.connected || liveVoiceChId);
+      availableGuilds.push({
+        id: g.id,
+        name: g.name,
+        voiceConnected,
+        voiceChannelId: liveVoiceChId,
+        voiceChannelName: liveVoiceChName,
+      });
+      if (voiceConnected && liveVoiceChId) {
+        activeGuilds.push({
+          guildId: g.id,
+          guildName: g.name,
+          voiceChannelId: liveVoiceChId,
+          voiceChannelName: liveVoiceChName ?? liveVoiceChId,
+          state: snap?.state ?? 'idle',
+          nowPlayingTitle: snap?.nowPlaying?.title ?? null,
+        });
+      }
+    }
+  } else {
+    for (const snap of sessionByGuild.values()) {
+      availableGuilds.push({
+        id: snap.guildId,
+        name: snap.guildId,
+        voiceConnected: true,
+        voiceChannelId: snap.voiceChannelId,
+        voiceChannelName: snap.voiceChannelName,
+      });
+      if (snap.voiceChannelId) {
+        activeGuilds.push({
+          guildId: snap.guildId,
+          guildName: snap.guildId,
+          voiceChannelId: snap.voiceChannelId,
+          voiceChannelName: snap.voiceChannelName ?? snap.voiceChannelId,
+          state: snap.state,
+          nowPlayingTitle: snap.nowPlaying?.title ?? null,
+        });
+      }
+    }
+  }
+
+  return { availableGuilds, activeGuilds, sessionByGuild };
+}
+
+function resolveMusicGuildId(reqGuildId?: unknown, reqChannelId?: unknown): string {
+  const explicitGuildId = isSnowflakeOrEmpty(reqGuildId);
+  if (explicitGuildId && (!client?.isReady() || client.guilds.cache.has(explicitGuildId))) {
+    return explicitGuildId;
+  }
+
+  const channelId = isSnowflakeOrEmpty(reqChannelId);
+  if (channelId && client?.isReady()) {
+    for (const g of client.guilds.cache.values()) {
+      if (g.channels.cache.has(channelId)) {
+        return g.id;
+      }
+    }
+  }
+
+  const { activeGuilds } = getConnectedMusicGuildSummaries();
+  if (activeGuilds.length > 0) {
+    return activeGuilds[0].guildId;
+  }
+
+  return getPrimaryGuildId();
+}
+
+function buildEnrichedMusicSnapshot(guildId: string) {
+  const { availableGuilds, activeGuilds } = getConnectedMusicGuildSummaries();
+  const baseSnap = getMusicSnapshot(guildId);
+  const guildObj = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  const guildName = guildObj?.name ?? availableGuilds.find((g) => g.id === guildId)?.name ?? null;
+  const liveVoiceChId = baseSnap.voiceChannelId ?? guildObj?.members.me?.voice?.channelId ?? null;
+  const liveVoiceChName =
+    baseSnap.voiceChannelName ??
+    (liveVoiceChId && guildObj ? guildObj.channels.cache.get(liveVoiceChId)?.name ?? null : null);
+  const saved = ensureGuildData(store, guildId).music247;
+
+  return {
+    ...baseSnap,
+    guildName,
+    connected: Boolean(baseSnap.connected || liveVoiceChId),
+    voiceChannelId: liveVoiceChId,
+    voiceChannelName: liveVoiceChName,
+    mode247: baseSnap.connected ? baseSnap.mode247 : Boolean(saved?.enabled),
+    activeGuilds,
+    availableGuilds,
+  };
+}
+
+app.get('/api/bot/music/status', (req: Request, res: Response) => {
+  const guildId = resolveMusicGuildId(req.query.guildId);
+  res.json(buildEnrichedMusicSnapshot(guildId));
+});
+
+app.post('/api/bot/music/join', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const body = req.body as { guildId?: unknown; channelId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId, body?.channelId);
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const channelId = isSnowflakeOrEmpty(body?.channelId);
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih voice channel Discord yang valid terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || !isVoiceChannelValid(channel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
+  try {
+    await joinGuildVoiceChannel(guild, channel, {
+      mode247: savedMode247,
+      onLog: (s, d) => pushLog('music', s, d),
+      onMode247Change: persistMusic247(guildId),
+    });
+    res.json({
+      ok: true,
+      message: `Bot bergabung ke #${channel.name} (${guild.name})${savedMode247 ? ' — Mode 24/7 aktif.' : '.'}`,
+      snapshot: buildEnrichedMusicSnapshot(guildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal bergabung ke voice channel.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/leave', (req: Request, res: Response) => {
+  const body = req.body as { guildId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId);
+  const left = leaveGuildVoice(guildId, { manual: true });
+  const target = ensureGuildData(store, guildId);
+  if (target.music247) {
+    target.music247.enabled = false;
+    saveStore(store);
+  }
+  if (left) {
+    pushLog('music', 'Leave voice channel dari Dashboard', guildId);
+  }
+  res.json({
+    ok: true,
+    message: left ? 'Bot keluar dari voice channel.' : 'Bot sedang tidak berada di voice channel.',
+    snapshot: buildEnrichedMusicSnapshot(guildId),
+  });
+});
+
+app.post('/api/bot/music/play', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const body = req.body as { query?: unknown; channelId?: unknown; guildId?: unknown };
+  const guildId = resolveMusicGuildId(body.guildId, body.channelId);
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const query = typeof body.query === 'string' ? body.query.trim().slice(0, 500) : '';
+  if (!query) {
+    res.status(400).json({ error: 'Masukkan link YouTube, Spotify, SoundCloud, audio langsung, atau judul lagu.' });
+    return;
+  }
+
+  const currentSnap = getMusicSnapshot(guildId);
+  const requestedChannelId =
+    body.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : currentSnap.voiceChannelId;
+  const targetChannelId =
+    requestedChannelId || currentSnap.voiceChannelId || guild.members.me?.voice?.channelId || '';
+  if (!targetChannelId) {
+    res.status(400).json({ error: 'Pilih voice channel tujuan terlebih dahulu.' });
+    return;
+  }
+  const voiceChannel = guild.channels.cache.get(targetChannelId);
+  if (!voiceChannel || !isVoiceChannelValid(voiceChannel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+
+  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
+  try {
+    const tracks = await resolveMusicTracks(query, 'Dashboard Admin');
+    const { added, startedNow, playError } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
+      mode247: savedMode247,
+      onLog: (s, d) => pushLog('music', s, d),
+      onMode247Change: persistMusic247(guildId),
+    });
+    if (playError) {
+      res.status(502).json({
+        error: playError,
+        snapshot: buildEnrichedMusicSnapshot(guildId),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      added,
+      startedNow,
+      message:
+        added > 1
+          ? `Berhasil menambahkan ${added} lagu dari playlist ke antrean (${guild.name}).`
+          : startedNow
+            ? `Mulai memutar ${tracks[0].title} (${guild.name})`
+            : `Ditambahkan ke antrean: ${tracks[0].title}`,
+      snapshot: buildEnrichedMusicSnapshot(guildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memuat lagu tersebut.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/test-tone', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const body = req.body as { channelId?: unknown; guildId?: unknown };
+  const guildId = resolveMusicGuildId(body?.guildId, body?.channelId);
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const currentSnap = getMusicSnapshot(guildId);
+  const targetChannelId =
+    body?.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : currentSnap.voiceChannelId;
+  const effectiveId = targetChannelId || currentSnap.voiceChannelId || guild.members.me?.voice?.channelId || '';
+  if (!effectiveId) {
+    res.status(400).json({ error: 'Pilih voice channel terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(effectiveId);
+  if (!channel || !isVoiceChannelValid(channel)) {
+    res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
+    return;
+  }
+  try {
+    await playVoiceTestTone(guild, channel, (s, d) => pushLog('music', s, d));
+    res.json({
+      ok: true,
+      message: `Nada tes audio diputar di #${channel.name} (${guild.name}).`,
+      snapshot: buildEnrichedMusicSnapshot(guildId),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal memutar nada tes.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/music/control', async (req: Request, res: Response) => {
+  const body = req.body as {
+    action?: unknown;
+    value?: unknown;
+    index?: unknown;
+    channelId?: unknown;
+    guildId?: unknown;
+  };
+  const guildId = resolveMusicGuildId(body.guildId, body.channelId);
+  const validActions = new Set([
+    'pause',
+    'resume',
+    'toggle',
+    'skip',
+    'stop',
+    'shuffle',
+    'loop',
+    'autoplay',
+    'mode247',
+    'volume',
+    'remove',
+  ]);
+  const action = typeof body.action === 'string' ? body.action : '';
+  if (!validActions.has(action)) {
+    res.status(400).json({ error: 'Aksi kontrol musik tidak valid.' });
+    return;
+  }
+  const value =
+    typeof body.value === 'string' || typeof body.value === 'number' ? body.value : undefined;
+  const index = typeof body.index === 'number' ? body.index : undefined;
+
+  if (action === 'mode247') {
+    const currentSnap = getMusicSnapshot(guildId);
+    const requested = typeof value === 'string' ? value.toLowerCase() : '';
+    const turnOn = requested === 'on' || (!requested && !ensureGuildData(store, guildId).music247?.enabled);
+    if (!currentSnap.connected) {
+      if (!turnOn) {
+        const target = ensureGuildData(store, guildId);
+        target.music247 = {
+          enabled: false,
+          voiceChannelId: target.music247?.voiceChannelId ?? '',
+          textChannelId: target.music247?.textChannelId ?? null,
+        };
+        saveStore(store);
+        res.json({
+          ok: true,
+          message: 'Mode 24/7: **MATI**.',
+          snapshot: buildEnrichedMusicSnapshot(guildId),
+        });
+        return;
+      }
+      if (!client?.isReady()) {
+        res.status(503).json({ error: 'Bot Discord belum online.' });
+        return;
+      }
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) {
+        res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+        return;
+      }
+      const targetChannelId =
+        isSnowflakeOrEmpty(body.channelId) ||
+        guild.members.me?.voice?.channelId ||
+        ensureGuildData(store, guildId).music247?.voiceChannelId ||
+        '';
+      const voiceChannel = targetChannelId ? guild.channels.cache.get(targetChannelId) : null;
+      if (!voiceChannel || !isVoiceChannelValid(voiceChannel)) {
+        res.status(400).json({ error: 'Pilih voice channel terlebih dahulu untuk mengaktifkan Mode 24/7.' });
+        return;
+      }
+      try {
+        await joinGuildVoiceChannel(guild, voiceChannel, {
+          mode247: true,
+          autoStart247: true,
+          onLog: (s, d) => pushLog('music', s, d),
+          onMode247Change: persistMusic247(guildId),
+        });
+        res.json({
+          ok: true,
+          message: `Mode 24/7 aktif di #${voiceChannel.name} (${guild.name}) — bot otomatis putar lagu 24 jam nonstop & tidak ikut keluar.`,
+          snapshot: buildEnrichedMusicSnapshot(guildId),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal mengaktifkan Mode 24/7.';
+        res.status(500).json({ error: msg });
+      }
+      return;
+    }
+  }
+
+  const result = controlMusic(
+    guildId,
+    action as 'pause' | 'resume' | 'toggle' | 'skip' | 'stop' | 'shuffle' | 'loop' | 'autoplay' | 'mode247' | 'volume' | 'remove',
+    value,
+    index
+  );
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    snapshot: buildEnrichedMusicSnapshot(guildId),
+  });
+});
+
+let selfPingTimer: ReturnType<typeof setInterval> | null = null;
+
+function startSelfKeepAliveLoop(): void {
+  if (selfPingTimer) clearInterval(selfPingTimer);
+  selfPingTimer = setInterval(async () => {
+    if (!store.settings.autoKeepAlivePing) return;
+    const rawUrl = (process.env.APP_URL ?? '').trim();
+    if (!rawUrl) return;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      const healthUrl = `${parsed.origin}/health`;
+      await fetch(healthUrl, { method: 'GET', signal: AbortSignal.timeout(5000) });
+    } catch {
+      // Ignore transient self-ping network errors
+    }
+  }, 4 * 60 * 1000);
+}
+
+async function bootstrap(): Promise<void> {
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    pushLog('system', `Keep-alive server aktif di port ${PORT}`, 'Siap menerima health check 24/7');
+    startSelfKeepAliveLoop();
+    void startDiscordBot(false);
+  });
+
+  const shutdown = async () => {
+    if (selfPingTimer) clearInterval(selfPingTimer);
+    await destroyDiscordClient();
+    httpServer.close(() => process.exit(0));
+  };
+
+  process.on('SIGTERM', () => {
+    void shutdown();
+  });
+  process.on('SIGINT', () => {
+    void shutdown();
+  });
+}
+
+void bootstrap();

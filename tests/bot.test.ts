@@ -1,0 +1,3174 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { ChannelType, MessageFlags, PermissionFlagsBits } from 'discord.js';
+
+const testDataDirectory = path.join(os.tmpdir(), `vienna-bot-tests-${process.pid}-${Date.now()}`);
+process.env.VIENNA_DATA_PATH = path.join(testDataDirectory, 'guilds.json');
+
+import { buildViennaSlashCommands } from '../bot/commands.ts';
+import {
+  buildManualProductCardPayload,
+  buildPurchaseLogCard,
+  buildVerifyContainer,
+  getEffectiveSellerRef,
+  handleButton,
+  handleGuildMemberAdd,
+  handleGuildMemberRemove,
+  handleInteractionCreate,
+  handleMessageCreate,
+  handleMessageUpdate,
+  handleModalSubmit,
+  handleSlashCommand,
+  handleStringSelect,
+  isTicketSellerOrAdmin,
+  parseMusicPrefixCommand,
+  publishManualProductCard,
+  refreshSavedPanelsOnStartup,
+  renderInviterText,
+  renderWelcomeText,
+  resolveInvoiceQrisConfig,
+  resolveSellerMember,
+  sanitizeSellerName,
+} from '../bot/handlers.ts';
+import { applyDeclarativeUpdate, buildExportBundle } from '../bot/importer.ts';
+import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
+import { DEFAULT_STORE, ensureGuildData, loadStore, saveStore } from '../bot/store.ts';
+import type { PersistedStore } from '../bot/store.ts';
+import {
+  clearAutoModTransientState,
+  evaluateAutoModMessage,
+  normalizeDomainList,
+  resolveEscalatedPunishment,
+} from '../bot/automod.ts';
+import {
+  formatStructureSummary,
+  scanGuildStructure,
+} from '../bot/guildScanner.ts';
+import {
+  buildFfmpegOpusArgs,
+  buildMusicControlRows,
+  buildNowPlayingEmbed,
+  buildQueueEmbed,
+  buildStartedPlayingEmbed,
+  controlMusic,
+  detectMusicQueryKind,
+  formatSeconds,
+  formatStartedPlayingLabel,
+  getAllMusicSnapshots,
+  getMusicSnapshot,
+  handleVoiceStateUpdate,
+  isAutoplayCandidatePlayable,
+  isFullLengthSoundCloudTrack,
+  isShortPreviewTitle,
+  markTrackUnplayable,
+  parseSpotifyEmbedHtml,
+  resolveStartedPlayingChannels,
+  scoreTrackCandidate,
+} from '../bot/music.ts';
+import {
+  clearMusicSourceEmojiMap,
+  renderMusicSourceLogoBuffer,
+  resolveMusicLogoKey,
+  setMusicSourceEmojiMap,
+} from '../bot/musicIcons.ts';
+import {
+  fetchCachedImageAttachment,
+  isAllowedDiscordCdnUrl,
+  isSafeHttpsUrl,
+  renderWelcomeBannerBuffer,
+  resolveCustomEmojiShortcodes,
+  resolveImageOrPinterestUrl,
+} from '../bot/utils.ts';
+
+test.after(async () => {
+  await fs.rm(testDataDirectory, { recursive: true, force: true });
+});
+
+function createRuntimeContext(initialStore?: PersistedStore) {
+  let currentStore = initialStore ?? structuredClone(DEFAULT_STORE);
+  const logs: Array<{ type: string; summary: string; detail: string }> = [];
+  return {
+    logs,
+    getStore: () => currentStore,
+    setStore: (next: PersistedStore) => {
+      currentStore = next;
+    },
+    pushLog: (type: string, summary: string, detail: string) => {
+      logs.push({ type, summary, detail });
+    },
+    getUptimeString: () => '0j 1m 0d',
+  };
+}
+
+function makeMockClient(extraEmojis: Array<{ id: string; name: string; animated: boolean }> = []) {
+  const emojiCache = new Map(extraEmojis.map((e) => [e.id, { ...e, toString: () => `<${e.animated ? 'a' : ''}:${e.name}:${e.id}>` }]));
+  return {
+    user: {
+      id: 'bot-user-id',
+      tag: 'Vienna Bot#0001',
+      displayAvatarURL: () => 'https://cdn.example/bot-avatar.png',
+    },
+    ws: { ping: 24 },
+    emojis: {
+      cache: Object.assign(emojiCache, {
+        filter(fn: (e: { id: string; name: string; animated: boolean }) => boolean) {
+          const matches = [...emojiCache.values()].filter(fn);
+          return {
+            size: matches.length,
+            first: () => matches[0] ?? null,
+          };
+        },
+      }),
+    },
+    guilds: { cache: new Map() },
+  };
+}
+
+function makeMockGuild(id = 'guild-test', emojis: Array<{ id: string; name: string; animated: boolean }> = []) {
+  const emojiCache = new Map(emojis.map((e) => [e.id, { ...e, toString: () => `<${e.animated ? 'a' : ''}:${e.name}:${e.id}>` }]));
+  const channelsMap = new Map<string, Record<string, unknown>>();
+  return {
+    id,
+    name: 'Royal House Vallencourt',
+    ownerId: 'owner-user-id',
+    memberCount: 42,
+    premiumTier: 2,
+    createdAt: new Date('2025-01-01T00:00:00.000Z'),
+    iconURL: () => 'https://cdn.example/server-icon.png',
+    roles: { everyone: { id: id } },
+    emojis: {
+      cache: Object.assign(emojiCache, {
+        filter(fn: (e: { id: string; name: string; animated: boolean }) => boolean) {
+          const matches = [...emojiCache.values()].filter(fn);
+          return {
+            size: matches.length,
+            first: () => matches[0] ?? null,
+          };
+        },
+      }),
+    },
+    channels: {
+      cache: channelsMap,
+      fetch: async (channelId: string) => channelsMap.get(channelId) ?? null,
+    },
+    members: {
+      fetch: async () => null,
+    },
+  };
+}
+
+function makeAdminMember(guildId = 'guild-test', id = 'admin-user') {
+  return {
+    id,
+    guild: { id: guildId, ownerId: 'owner-user-id' },
+    permissions: { has: (perm: bigint) => perm === PermissionFlagsBits.ManageGuild || perm === PermissionFlagsBits.Administrator },
+    roles: {
+      cache: { has: () => false },
+      highest: { position: 10, comparePositionTo: (other: { position: number }) => 10 - other.position },
+    },
+  };
+}
+
+test('slash command definitions include store, ticket, verification, and moderation commands', () => {
+  const commands = buildViennaSlashCommands().map((c) => c.toJSON());
+  const names = commands.map((c) => c.name);
+  for (const required of [
+    'set',
+    'inviter',
+    'welcome',
+    'invites',
+    'inviter-test',
+    'panel',
+    'reset',
+    'announcement',
+    'pricelist',
+    'qrist',
+    'acc',
+    'paymentlog',
+    'hapus',
+    'edit-pesan',
+    'warn',
+    'warnings',
+    'clear-warnings',
+    'timeout',
+    'untimeout',
+    'kick',
+    'ban',
+    'unban',
+    'set-modlog',
+    'modlogs',
+    'case',
+    'mod-config',
+    'set-modrole',
+    'set-punishment',
+  ]) {
+    assert.ok(names.includes(required), `Missing slash command: ${required}`);
+  }
+
+  const panelCmd = commands.find((c) => c.name === 'panel');
+  const panelSubs = (panelCmd?.options ?? []).map((o: { name?: string }) => o.name);
+  assert.ok(panelSubs.includes('verif'));
+  assert.ok(panelSubs.includes('ticket'));
+
+  const purge = commands.find((c) => c.name === 'hapus');
+  const purgeSub = purge?.options?.[0] as { options?: Array<{ name: string; min_value: number; max_value: number; required: boolean }> } | undefined;
+  const amount = purgeSub?.options?.[0]!;
+  assert.equal(amount.name, 'jumlah');
+  assert.equal(amount.min_value, 1);
+  assert.equal(amount.max_value, 2147483647);
+  assert.equal(amount.required, false);
+
+  const pricelist = commands.find((c) => c.name === 'pricelist');
+  assert.equal(pricelist?.default_member_permissions, PermissionFlagsBits.ManageGuild.toString());
+  const editPesan = commands.find((c) => c.name === 'edit-pesan');
+  assert.equal(editPesan?.default_member_permissions, PermissionFlagsBits.ManageGuild.toString());
+});
+
+test('purchase log card uses Components V2 with optional banner and official Discord CDN check', () => {
+  const withImage = buildPurchaseLogCard({
+    title: 'Linux Store — X6CV1',
+    body: '**User**\n└ » <@buyer-123>\n\n**Item**\n└ » Vienna Premium\n\n**Total**\n└ » Rp 4.500',
+    imageUrl: 'https://cdn.discordapp.com/attachments/1/2/payment-log.gif',
+    storeName: 'Linux Store',
+    footer: 'Pierre Store • Purchase Log • ✅ VERIFIED',
+  }).toJSON();
+
+  assert.equal(withImage.type, 17);
+  assert.deepEqual(
+    withImage.components.map((c: { type: number }) => c.type),
+    [10, 14, 10, 12, 14, 10]
+  );
+  assert.equal((withImage.components[0] as { content: string }).content, '## Linux Store — X6CV1');
+  assert.equal((withImage.components[5] as { content: string }).content, '-# Pierre Store • Purchase Log • ✅ VERIFIED');
+
+  const withoutImage = buildPurchaseLogCard({
+    title: 'Linux Store — X6CV2',
+    body: '**User**\n└ » <@buyer-123>',
+    storeName: 'Linux Store',
+    footer: 'Pierre Store • Purchase Log • ✅ VERIFIED',
+  }).toJSON();
+  assert.deepEqual(
+    withoutImage.components.map((c: { type: number }) => c.type),
+    [10, 14, 10, 14, 10]
+  );
+
+  assert.equal(isAllowedDiscordCdnUrl('https://cdn.discordapp.com/attachments/1/2/banner.png?ex=123'), true);
+  assert.equal(isAllowedDiscordCdnUrl('https://media.discordapp.net/attachments/1/2/banner.gif'), true);
+  assert.equal(isAllowedDiscordCdnUrl('https://images.example/banner.jpg'), false);
+});
+
+test('/edit-pesan opens Payment Log selector and saves updated template placeholders', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-edit-pesan');
+
+  let replyPayload: Record<string, unknown> | undefined;
+  await handleSlashCommand(
+    client as never,
+    {
+      commandName: 'edit-pesan',
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      reply: async (payload: Record<string, unknown>) => {
+        replyPayload = payload;
+      },
+    } as never,
+    ctx
+  );
+  assert.ok(replyPayload?.components);
+
+  let modalJson: Record<string, unknown> | undefined;
+  await handleStringSelect(
+    {
+      customId: 'vienna_edit_pesan_select',
+      values: ['payment_log'],
+      showModal: async (modal: { toJSON: () => Record<string, unknown> }) => {
+        modalJson = modal.toJSON();
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(modalJson?.custom_id, 'vienna_edit_pesan_payment_modal');
+
+  let modalReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_edit_pesan_payment_modal',
+      guild,
+      member: makeAdminMember(guild.id, 'admin-1'),
+      fields: {
+        getTextInputValue: (id: string) =>
+          ({
+            title: '{store} | {ticket}',
+            body: 'Pembeli {user} membeli {product} seharga {amount}',
+            footer: 'Disetujui {date}',
+          })[id] ?? '',
+      },
+      reply: async (payload: Record<string, unknown>) => {
+        modalReply = payload;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(modalReply?.content), /berhasil diperbarui/);
+  assert.equal(ctx.getStore().settings.paymentLogTitleTemplate, '{store} | {ticket}');
+  assert.equal(ctx.getStore().settings.paymentLogBodyTemplate, 'Pembeli {user} membeli {product} seharga {amount}');
+  assert.equal(ctx.getStore().settings.paymentLogFooterTemplate, 'Disetujui {date}');
+});
+
+test('custom emoji shortcodes resolve :name:, <:name:>, and external client cache', () => {
+  const guild = makeMockGuild('emoji-guild', [
+    { id: '123456789012345678', name: 'purn', animated: false },
+    { id: '123456789012345679', name: 'sparkle', animated: true },
+  ]);
+  const client = makeMockClient([{ id: '123456789012345682', name: 'external', animated: true }]);
+
+  const res1 = resolveCustomEmojiShortcodes(
+    'Halo :purn: <:purn:> dan :sparkle: :external: <:already:123456789012345680>',
+    client as never,
+    guild as never
+  );
+  assert.equal(
+    res1.text,
+    'Halo <:purn:123456789012345678> <:purn:123456789012345678> dan <a:sparkle:123456789012345679> <a:external:123456789012345682> <:already:123456789012345680>'
+  );
+  assert.deepEqual(res1.unresolved, []);
+
+  const res2 = resolveCustomEmojiShortcodes('Tidak ada :unknown:', client as never, guild as never);
+  assert.deepEqual(res2.unresolved, ['unknown']);
+});
+
+test('/qrist invoice, buyer proof upload, and /acc payment publish Components V2 purchase log', async (t) => {
+  const previousFetch = global.fetch;
+  const png = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(png), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const guild = makeMockGuild('guild-qris-flow', [{ id: '123456789012345678', name: 'sparkle', animated: true }]);
+  const client = makeMockClient();
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.qrisImageUrl = 'https://cdn.discordapp.com/attachments/1/2/qris.png';
+  gData.paymentLogImageUrl = 'https://cdn.discordapp.com/attachments/1/2/paylog.png';
+  gData.ticket.memberRoleId = 'member-role';
+  gData.ticket.purchaseLogChannelId = 'log-channel';
+
+  const logSent: Array<Record<string, unknown>> = [];
+  guild.channels.cache.set('log-channel', {
+    id: 'log-channel',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      logSent.push(payload);
+      return { id: 'log-msg-1' };
+    },
+  });
+
+  let invoiceEdited: Record<string, unknown> | undefined;
+  let reviewEdited: Record<string, unknown> | undefined;
+  const ticketChannel = {
+    id: 'ticket-channel-99',
+    isTextBased: () => true,
+    messages: {
+      fetch: async (id: string) => {
+        if (id === 'invoice-msg-1') {
+          return { id, edit: async (p: Record<string, unknown>) => { invoiceEdited = p; } };
+        }
+        if (id === 'review-msg-1') {
+          return { id, edit: async (p: Record<string, unknown>) => { reviewEdited = p; } };
+        }
+        return null;
+      },
+    },
+  };
+
+  let invoicePayload: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: `vienna_qris_modal:${ticketChannel.id}`,
+      guild,
+      channelId: ticketChannel.id,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      fields: {
+        getTextInputValue: (id: string) => ({ product: 'Item :sparkle:', price: '4500' })[id] ?? '',
+      },
+      reply: async (payload: Record<string, unknown>) => {
+        invoicePayload = payload;
+        return { id: 'invoice-msg-1' };
+      },
+    } as never,
+    ctx
+  );
+
+  assert.equal(invoicePayload?.flags, MessageFlags.IsComponentsV2);
+  const inv = gData.invoices[0];
+  assert.equal(inv.status, 'unpaid');
+  assert.equal(inv.amount, 4500);
+
+  let proofPrompt: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_submit:${inv.id}`,
+      guild,
+      channelId: ticketChannel.id,
+      user: { id: 'buyer-1', tag: 'Buyer#0001' },
+      member: {
+        id: 'buyer-1',
+        guild,
+        permissions: { has: () => false },
+        roles: { cache: { has: (r: string) => r === 'member-role' } },
+      },
+      reply: async (payload: Record<string, unknown>) => {
+        proofPrompt = payload;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(proofPrompt?.content), /bukti transfer QRIS/);
+
+  await handleMessageCreate(
+    client as never,
+    {
+      guild,
+      channelId: ticketChannel.id,
+      channel: ticketChannel,
+      author: { id: 'buyer-1', tag: 'Buyer#0001', bot: false },
+      member: { id: 'buyer-1', guild, permissions: { has: () => false }, roles: { cache: { has: () => true } } },
+      content: '',
+      attachments: Object.assign(
+        new Map([
+          ['att-1', { name: 'proof.png', contentType: 'image/png', url: 'https://cdn.discordapp.com/attachments/1/2/proof.png' }],
+        ]),
+        {
+          first: () => ({ name: 'proof.png', contentType: 'image/png', url: 'https://cdn.discordapp.com/attachments/1/2/proof.png' }),
+        }
+      ),
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      reply: async () => ({ id: 'review-msg-1' }),
+    } as never,
+    ctx
+  );
+  assert.equal(inv.status, 'pending');
+
+  let accReply: Record<string, unknown> | undefined;
+  await handleSlashCommand(
+    client as never,
+    {
+      commandName: 'acc',
+      guild,
+      channelId: ticketChannel.id,
+      channel: ticketChannel,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      options: { getSubcommand: () => 'payment' },
+      reply: async (payload: Record<string, unknown>) => {
+        accReply = payload;
+      },
+    } as never,
+    ctx
+  );
+
+  assert.equal(inv.status, 'paid');
+  assert.match(String(accReply?.content), /Pembayaran Berhasil/);
+  assert.ok(invoiceEdited);
+  assert.ok(reviewEdited);
+  assert.equal(logSent.length, 1);
+  assert.equal(logSent[0].flags, MessageFlags.IsComponentsV2);
+});
+
+test('AutoMod deletes invites, warns spam once with exact notice, and respects moderator exemption', async (t) => {
+  const realSetTimeout = global.setTimeout;
+  let scheduledDelete: (() => void) | undefined;
+  global.setTimeout = ((cb: () => void) => {
+    scheduledDelete = cb;
+    return { unref() {} } as unknown as NodeJS.Timeout;
+  }) as typeof setTimeout;
+  t.after(() => {
+    global.setTimeout = realSetTimeout;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-automod');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.autoMod.antiSpam = true;
+  gData.autoMod.inviteFilter = true;
+
+  let deleted = 0;
+  const notices: Array<Record<string, unknown>> = [];
+  const normalMember = {
+    id: 'member-1',
+    guild,
+    moderatable: false,
+    kickable: false,
+    bannable: false,
+    permissions: { has: () => false },
+    roles: { cache: { has: () => false } },
+  };
+  const channel = {
+    id: 'chat-1',
+    isTextBased: () => true,
+    isDMBased: () => false,
+    send: async (payload: Record<string, unknown>) => {
+      notices.push(payload);
+      return { delete: async () => { deleted += 10; } };
+    },
+  };
+
+  await handleMessageCreate(
+    client as never,
+    {
+      guild,
+      channelId: channel.id,
+      channel,
+      author: { id: normalMember.id, tag: 'User#0001', bot: false },
+      member: normalMember,
+      content: 'Join https://discord.gg/abc123',
+      attachments: new Map(),
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      delete: async () => { deleted += 1; },
+      reply: async () => {},
+    } as never,
+    ctx
+  );
+  assert.equal(deleted, 1);
+  assert.equal(gData.modCases[0].action, 'automod');
+
+  for (let i = 0; i < 5; i++) {
+    await handleMessageCreate(
+      client as never,
+      {
+        guild,
+        channelId: channel.id,
+        channel,
+        author: { id: normalMember.id, tag: 'User#0001', bot: false },
+        member: normalMember,
+        content: 'spam chat',
+        attachments: new Map(),
+        mentions: { users: { size: 0 }, roles: { size: 0 } },
+        delete: async () => { deleted += 1; },
+        reply: async () => {},
+      } as never,
+      ctx
+    );
+  }
+  assert.equal(notices[0].content, `<@${normalMember.id}> Jangan spam chat ya sayang🥰`);
+  assert.deepEqual(notices[0].allowedMentions, { users: [normalMember.id], parse: [] });
+  assert.equal(typeof scheduledDelete, 'function');
+});
+
+test('verification flow validates 32 char limit, rolls back nickname on role failure, and handles cooldown + 20-day return', async (t) => {
+  const previousFetch = global.fetch;
+  const png = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(png), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-verify-test');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.verify.channelId = 'verify-ch';
+  gData.verify.verifyRoleId = 'verify-role';
+  gData.verifyBannerUrl = 'https://cdn.discordapp.com/attachments/1/2/verify.png';
+
+  const roles = new Set<string>();
+  const nicknameHistory: Array<string | null> = [];
+  let shouldFailRoleAdd = false;
+  const member = {
+    id: 'verif-user-1',
+    nickname: 'OldName',
+    user: { username: 'VerifUser' },
+    guild,
+    roles: {
+      cache: { has: (r: string) => roles.has(r) },
+      add: async (r: string) => {
+        if (shouldFailRoleAdd) throw new Error('Role assign error');
+        roles.add(r);
+      },
+      remove: async (r: string) => {
+        roles.delete(r);
+      },
+    },
+    setNickname: async (val: string | null) => {
+      nicknameHistory.push(val);
+      member.nickname = val ?? 'OldName';
+    },
+  };
+
+  // > 32 characters rejected before nickname/role change
+  let tooLongReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_verify_modal',
+      guild,
+      member,
+      user: { id: member.id, tag: 'VerifUser#0001', displayAvatarURL: () => 'https://cdn.example/u.png' },
+      fields: { getTextInputValue: () => 'A'.repeat(33) },
+      reply: async (p: Record<string, unknown>) => { tooLongReply = p; },
+    } as never,
+    ctx
+  );
+  assert.match(String(tooLongReply?.content), /maksimal 32 karakter/);
+  assert.equal(nicknameHistory.length, 0);
+
+  // Role failure rolls back nickname
+  shouldFailRoleAdd = true;
+  let rollbackReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_verify_modal',
+      guild,
+      member,
+      user: { id: member.id, tag: 'VerifUser#0001', displayAvatarURL: () => 'https://cdn.example/u.png' },
+      fields: { getTextInputValue: () => 'Aria' },
+      reply: async (p: Record<string, unknown>) => { rollbackReply = p; },
+    } as never,
+    ctx
+  );
+  assert.match(String(rollbackReply?.content), /nickname dikembalikan/);
+  assert.deepEqual(nicknameHistory, ['Aria', 'OldName']);
+
+  // Successful verification posts Components V2 card & records cooldown
+  shouldFailRoleAdd = false;
+  let successReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_verify_modal',
+      guild,
+      member,
+      user: { id: member.id, tag: 'VerifUser#0001', displayAvatarURL: () => 'https://cdn.example/u.png' },
+      fields: { getTextInputValue: () => '**Aria #1**' },
+      reply: async (p: Record<string, unknown>) => { successReply = p; },
+    } as never,
+    ctx
+  );
+  assert.equal(successReply?.flags, MessageFlags.IsComponentsV2);
+  assert.equal(roles.has('verify-role'), true);
+
+  // Clicking verify within 30 days hits cooldown
+  let cooldownReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: 'vienna_verify_open',
+      guild,
+      member,
+      user: { id: member.id },
+      reply: async (p: Record<string, unknown>) => { cooldownReply = p; },
+      showModal: async () => assert.fail('Should not open modal during 30-day cooldown'),
+    } as never,
+    ctx
+  );
+  assert.match(String(cooldownReply?.content), /30 hari|hari/i);
+
+  // Member leaves & returns within 20 days -> role restored without changing nickname
+  await handleGuildMemberRemove({ id: member.id, guild } as never, ctx);
+  roles.delete('verify-role');
+  let restoreReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: 'vienna_verify_open',
+      guild,
+      member,
+      user: { id: member.id },
+      reply: async (p: Record<string, unknown>) => { restoreReply = p; },
+    } as never,
+    ctx
+  );
+  assert.equal(roles.has('verify-role'), true);
+  assert.match(String(restoreReply?.content), /dipulihkan/);
+
+  // Verify container structure check
+  const vCard = buildVerifyContainer({
+    bannerUrl: 'https://cdn.example/banner.png',
+    avatarUrl: 'https://cdn.example/avatar.png',
+    roleId: 'role-1',
+    isSuccess: false,
+  }).toJSON();
+  assert.equal(vCard.type, 17);
+  assert.equal(vCard.components[0].type, 9);
+  assert.equal(vCard.components[1].type, 12);
+  assert.equal(vCard.components[2].type, 14);
+  assert.equal(vCard.components[3].type, 1);
+});
+
+test('announcement rejects invalid color/image and resolves pin.it oEmbed while blocking untrusted redirects', async (t) => {
+  const previousFetch = global.fetch;
+  global.fetch = async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'pin.it') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://www.pinterest.com/pin/99360735500167749/' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        type: 'rich',
+        provider_name: 'Pinterest',
+        thumbnail_url: 'https://i.pinimg.com/236x/a7/66/56/pin-preview.jpg',
+      }),
+      { headers: { 'content-type': 'application/json' } }
+    );
+  };
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const pinResolved = await resolveImageOrPinterestUrl('https://pin.it/abc123');
+  assert.equal(pinResolved.ok, true);
+  assert.equal(pinResolved.imageUrl, 'https://i.pinimg.com/236x/a7/66/56/pin-preview.jpg');
+
+  global.fetch = async () =>
+    new Response(null, { status: 302, headers: { location: 'https://evil.example/pin/123/' } });
+  const untrusted = await resolveImageOrPinterestUrl('https://pin.it/evil');
+  assert.equal(untrusted.ok, false);
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-announce-validation');
+  let badColorReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_announce_modal:ch-1',
+      guild,
+      user: { id: 'admin-1' },
+      fields: {
+        getTextInputValue: (id: string) =>
+          ({ title: '', description: 'Test', image_url: '', accent_color: 'gold', footer: '' })[id] ?? '',
+      },
+      reply: async (p: Record<string, unknown>) => { badColorReply = p; },
+    } as never,
+    ctx
+  );
+  assert.equal(badColorReply?.flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  assert.match(JSON.stringify(badColorReply?.components), /Kode warna tidak valid/);
+});
+
+test('image size > 8MB is rejected during streaming and welcome banner renders 735x250 with gradient fallback', async (t) => {
+  const previousFetch = global.fetch;
+  global.fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(8 * 1024 * 1024 + 1));
+          controller.close();
+        },
+      }),
+      { headers: { 'content-type': 'image/png' } }
+    );
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  await assert.rejects(
+    fetchCachedImageAttachment(`https://cdn.example/oversized-${Date.now()}.png`, 'size-test', 'size-test', {
+      strictSizeError: true,
+    }),
+    /melebihi batas ukuran 8 MB/
+  );
+
+  const pixel = createCanvas(1, 1).toBuffer('image/png');
+  let callNum = 0;
+  global.fetch = async () => {
+    callNum += 1;
+    if (callNum === 1) return new Response('', { status: 404 });
+    return new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  };
+  const buf = await renderWelcomeBannerBuffer(
+    {
+      displayName: 'ViennaUser',
+      user: { username: 'ViennaUser', displayAvatarURL: () => 'https://cdn.example/avatar.png' },
+    } as never,
+    'https://cdn.example/missing-bg.png'
+  );
+  const img = await loadImage(buf);
+  assert.equal(img.width, 735);
+  assert.equal(img.height, 250);
+});
+
+test('renderWelcomeText, renderInviterText, startup legacy embed migration, and guild store validation work', async () => {
+  const member = {
+    id: '123',
+    user: { username: 'ViennaUser' },
+    guild: { name: 'Vienna Server' },
+  };
+  assert.equal(
+    renderWelcomeText('Welcome {user} ({username}) to {server}', member),
+    'Welcome <@123> (ViennaUser) to Vienna Server'
+  );
+  assert.equal(
+    renderInviterText('{user} oleh {userinvite} ({total})', member, 'inv-1', 7),
+    '<@123> oleh <@inv-1> (7)'
+  );
+
+  // Startup migrates legacy embed ticket panel to Components V2
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-startup-migrate');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticketBannerUrl = '';
+  gData.ticket.panelChannelId = 'ticket-ch';
+  gData.ticket.panelMessageId = 'legacy-msg-1';
+  let oldDeleted = false;
+  let sentNew: Record<string, unknown> | undefined;
+  guild.channels.cache.set('ticket-ch', {
+    id: 'ticket-ch',
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => ({
+        id: 'legacy-msg-1',
+        embeds: [{}],
+        content: '',
+        delete: async () => { oldDeleted = true; },
+      }),
+    },
+    send: async (payload: Record<string, unknown>) => {
+      sentNew = payload;
+      return { id: 'new-v2-msg-1' };
+    },
+  });
+  client.guilds.cache.set(guild.id, guild);
+
+  await refreshSavedPanelsOnStartup(client as never, ctx);
+  assert.equal(oldDeleted, true);
+  assert.equal(sentNew?.flags, MessageFlags.IsComponentsV2);
+  assert.equal(ctx.getStore().guilds[guild.id].ticket.panelMessageId, 'new-v2-msg-1');
+
+  // Importer supports native Vienna guilds.json and rejects executable files
+  const store = loadStore();
+  assert.throws(
+    () => applyDeclarativeUpdate('index.js', 'console.log(1)', store, guild.id),
+    /Demi keamanan/
+  );
+
+  // Store rejects guilds: null
+  const invalidDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vienna-invalid-store-'));
+  const prevPath = process.env.VIENNA_DATA_PATH;
+  process.env.VIENNA_DATA_PATH = path.join(invalidDir, 'guilds.json');
+  await fs.writeFile(process.env.VIENNA_DATA_PATH, JSON.stringify({ guilds: null }), 'utf8');
+  try {
+    assert.throws(() => loadStore(), /tidak valid/);
+  } finally {
+    process.env.VIENNA_DATA_PATH = prevPath;
+    await fs.rm(invalidDir, { recursive: true, force: true });
+  }
+});
+
+test('legacy ticket/verify/payment buttons defer immediately and handle raw API member roles', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-legacy-buttons');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticket.memberRoleId = 'member-role';
+
+  const createdChannels: Array<Record<string, unknown>> = [];
+  const channelSends: Array<Record<string, unknown>> = [];
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async (opts: Record<string, unknown>) => {
+      createdChannels.push(opts);
+      return {
+        id: `ch-${createdChannels.length}`,
+        url: `https://discord.com/channels/${guild.id}/ch-${createdChannels.length}`,
+        send: async (payload: Record<string, unknown>) => {
+          channelSends.push(payload);
+          return { id: 'welcome-msg' };
+        },
+      };
+    };
+
+  let deferCalled = false;
+  let editReplyPayload: Record<string, unknown> | undefined;
+  const legacyTicketInteraction = {
+    customId: 'ticket:create:panel1:order',
+    guild,
+    deferred: false,
+    replied: false,
+    user: { id: 'buyer-raw', username: 'BuyerRaw', tag: 'BuyerRaw#0001' },
+    member: {
+      id: 'buyer-raw',
+      guild,
+      permissions: '0',
+      roles: ['member-role'],
+    },
+    deferReply: async (opts: { flags: number }) => {
+      assert.equal(opts.flags, MessageFlags.Ephemeral);
+      deferCalled = true;
+      legacyTicketInteraction.deferred = true;
+    },
+    editReply: async (payload: Record<string, unknown>) => {
+      editReplyPayload = payload;
+    },
+    reply: async () => assert.fail('Should editReply after deferReply'),
+  };
+
+  await handleButton(client as never, legacyTicketInteraction as never, ctx);
+  assert.equal(deferCalled, true);
+  assert.equal(createdChannels.length, 1);
+  assert.match(String(createdChannels[0].name), /^purchase-buyerraw-/);
+  assert.match(String(editReplyPayload?.content), /Tiket Anda berhasil dibuat/);
+  assert.equal(gData.activeTickets.length, 1);
+  assert.equal(channelSends.length, 1);
+
+  // Clicking again while active ticket exists hits 1-ticket restriction via editReply
+  let restrictedEdit: Record<string, unknown> | undefined;
+  const secondInteraction = {
+    customId: 'ticket:create:panel1:ask',
+    guild,
+    deferred: false,
+    replied: false,
+    user: { id: 'buyer-raw', username: 'BuyerRaw', tag: 'BuyerRaw#0001' },
+    member: { id: 'buyer-raw', guild, permissions: '0', roles: ['member-role'] },
+    deferReply: async () => {
+      secondInteraction.deferred = true;
+    },
+    editReply: async (payload: Record<string, unknown>) => {
+      restrictedEdit = payload;
+    },
+    reply: async () => assert.fail('Should editReply after deferReply'),
+  };
+  await handleButton(client as never, secondInteraction as never, ctx);
+  assert.match(String(restrictedEdit?.content), /masih memiliki 1 tiket aktif/);
+
+  // Legacy verify:<roleId> opens modal cleanly
+  let modalOpened = false;
+  await handleButton(
+    client as never,
+    {
+      customId: 'verify:role-legacy-1',
+      guild,
+      user: { id: 'new-user', tag: 'NewUser#0001' },
+      member: { id: 'new-user', guild, permissions: '0', roles: [] },
+      showModal: async () => {
+        modalOpened = true;
+      },
+      reply: async () => assert.fail('Should open modal'),
+    } as never,
+    ctx
+  );
+  assert.equal(modalOpened, true);
+
+  // Legacy payment:proof:<txId> responds cleanly without timing out
+  let proofLegacyReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: 'payment:proof:nonexistent-tx',
+      guild,
+      channelId: 'ch-1',
+      user: { id: 'buyer-raw', tag: 'BuyerRaw#0001' },
+      member: { id: 'buyer-raw', guild, permissions: '0', roles: ['member-role'] },
+      reply: async (p: Record<string, unknown>) => {
+        proofLegacyReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(proofLegacyReply?.content), /tidak tersedia/);
+
+  // Legacy ticket:close:<ticketId> closes ticket for admin
+  let closeReply: unknown;
+  await handleButton(
+    client as never,
+    {
+      customId: `ticket:close:${gData.activeTickets[0].code}`,
+      guild,
+      channelId: 'ch-1',
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      reply: async (p: unknown) => {
+        closeReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(closeReply), /Tiket ditutup/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 0);
+});
+
+test('/paymentlog posts exact Purchase Log Components V2 card and /panel ticket resends Ticket Center', async (t) => {
+  const previousFetch = global.fetch;
+  const png = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(png), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-paymentlog-cmd');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticket.purchaseLogChannelId = 'paylog-ch';
+  gData.ticket.panelChannelId = 'ticket-panel-ch';
+  gData.ticketBannerUrl = '';
+  gData.paymentLogImageUrl = 'https://cdn.discordapp.com/attachments/1/2/thanks_banner_585x75_uncut_v2.png';
+
+  const sentPaylogs: Array<Record<string, unknown>> = [];
+  const sentPanels: Array<Record<string, unknown>> = [];
+  guild.channels.cache.set('paylog-ch', {
+    id: 'paylog-ch',
+    name: 'payment-log',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      sentPaylogs.push(payload);
+      return { id: 'paylog-msg-1' };
+    },
+  });
+  guild.channels.cache.set('ticket-panel-ch', {
+    id: 'ticket-panel-ch',
+    name: 'purchase-ticket',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      sentPanels.push(payload);
+      return { id: 'panel-msg-new' };
+    },
+  });
+
+  let paymentLogReply: Record<string, unknown> | undefined;
+  const paylogInteraction = {
+    commandName: 'paymentlog',
+    guild,
+    channelId: 'other-ch',
+    deferred: false,
+    user: { id: 'admin-1', tag: 'Admin#0001' },
+    member: makeAdminMember(guild.id, 'admin-1'),
+    options: {
+      getUser: (name: string) => (name === 'pembeli' ? { id: 'erik-id', tag: 'erik#0001' } : null),
+      getString: (name: string) => ({ item: 'Nitro 3Bulan', kode: 'dwgbm' })[name] ?? null,
+      getInteger: (name: string) => (name === 'total' ? 40000 : null),
+      getChannel: () => null,
+    },
+    deferReply: async () => {
+      paylogInteraction.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      paymentLogReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      paymentLogReply = p;
+    },
+  };
+
+  await handleSlashCommand(client as never, paylogInteraction as never, ctx);
+  assert.match(String(paymentLogReply?.content), /#DWGBM/);
+  assert.equal(sentPaylogs.length, 1);
+  assert.equal(sentPaylogs[0].flags, MessageFlags.IsComponentsV2);
+  const serialized = JSON.stringify(sentPaylogs[0].components);
+  assert.match(serialized, /Linux Store — DWGBM/);
+  assert.match(serialized, /<@erik-id>/);
+  assert.match(serialized, /Nitro 3Bulan/);
+  assert.match(serialized, /Rp 40\.000/);
+  assert.match(serialized, /Pierre Store • Purchase Log • ✅ VERIFIED/);
+
+  let panelReply: Record<string, unknown> | undefined;
+  const panelInteraction = {
+    commandName: 'panel',
+    guild,
+    deferred: false,
+    user: { id: 'admin-1', tag: 'Admin#0001' },
+    member: makeAdminMember(guild.id, 'admin-1'),
+    options: {
+      getSubcommand: () => 'ticket',
+    },
+    deferReply: async () => {
+      panelInteraction.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      panelReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      panelReply = p;
+    },
+  };
+
+  await handleSlashCommand(client as never, panelInteraction as never, ctx);
+  assert.match(String(panelReply?.content), /Ticket Center/);
+  assert.equal(sentPanels.length, 1);
+  assert.equal(ctx.getStore().guilds[guild.id].ticket.panelMessageId, 'panel-msg-new');
+});
+
+test('/pricelist publishes interactive Buy button that auto-creates a purchase ticket channel', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-pricelist-buy');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticket.purchaseCategoryId = 'cat-purchase-1';
+
+  const sentCards: Array<Record<string, unknown>> = [];
+  guild.channels.cache.set('menu-ch', {
+    id: 'menu-ch',
+    name: 'menu-bot',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      sentCards.push(payload);
+      return { id: 'pricelist-msg-1' };
+    },
+  });
+
+  const createdChannels: Array<Record<string, unknown>> = [];
+  const ticketMessages: Array<Record<string, unknown>> = [];
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async (opts: Record<string, unknown>) => {
+      createdChannels.push(opts);
+      return {
+        id: 'ticket-auto-1',
+        url: `https://discord.com/channels/${guild.id}/ticket-auto-1`,
+        send: async (payload: Record<string, unknown>) => {
+          ticketMessages.push(payload);
+          return { id: 'welcome-ticket-1' };
+        },
+      };
+    };
+
+  let previewReply: Record<string, unknown> | undefined;
+  await handleModalSubmit(
+    client as never,
+    {
+      customId: 'vienna_pricelist_modal:menu-ch',
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      fields: {
+        getTextInputValue: (id: string) =>
+          ({
+            image_url: '',
+            description: '## Starter Pack\n`Rp5.000`\n* Setup kategori & channel',
+          })[id] ?? '',
+      },
+      reply: async (p: Record<string, unknown>) => {
+        previewReply = p;
+      },
+    } as never,
+    ctx
+  );
+
+  const previewJson = JSON.stringify(previewReply?.components);
+  const draftMatch = previewJson.match(/vienna_preview_send:([a-z0-9-]+)/i);
+  assert.ok(draftMatch?.[1], 'Preview draft ID should exist');
+
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_preview_send:${draftMatch[1]}`,
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      update: async () => {},
+      reply: async () => {},
+    } as never,
+    ctx
+  );
+
+  assert.equal(sentCards.length, 1);
+  const cardComponents = (sentCards[0].components as Array<{ toJSON: () => Record<string, unknown> }>)[0].toJSON();
+  const cardJson = JSON.stringify(cardComponents);
+  assert.match(cardJson, /"custom_id":"vienna_pricelist_buy"/);
+  assert.match(cardJson, /"label":"Buy"/);
+
+  let buyReply: Record<string, unknown> | undefined;
+  const buyInteraction = {
+    customId: 'vienna_pricelist_buy',
+    guild,
+    deferred: false,
+    replied: false,
+    message: { components: [cardComponents] },
+    user: { id: 'buyer-99', username: 'BuyerNine', tag: 'BuyerNine#0001' },
+    member: { id: 'buyer-99', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInteraction.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      buyReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      buyReply = p;
+    },
+  };
+
+  await handleButton(client as never, buyInteraction as never, ctx);
+  assert.equal(createdChannels.length, 1);
+  assert.match(String(createdChannels[0].name), /^purchase-buyernine-/);
+  assert.equal(createdChannels[0].parent, 'cat-purchase-1');
+  assert.match(String(buyReply?.content), /<#ticket-auto-1>/);
+  assert.equal(ticketMessages.length, 1);
+  assert.match(JSON.stringify(ticketMessages[0].components), /Starter Pack/);
+});
+
+test('handleMessageCreate deduplicates identical message IDs so cara order auto-reply sends only once', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-dedup-order');
+  ensureGuildData(ctx.getStore(), guild.id);
+
+  const replies: Array<Record<string, unknown>> = [];
+  const msg = {
+    id: `msg-dup-${Date.now()}`,
+    guild,
+    channelId: 'ch-chat-1',
+    content: 'cara order',
+    attachments: new Map(),
+    mentions: { users: new Map(), roles: new Map() },
+    author: { id: 'buyer-1', bot: false, tag: 'Buyer#0001' },
+    member: null,
+    reply: async (payload: Record<string, unknown>) => {
+      replies.push(payload);
+      return { id: `reply-${replies.length}` };
+    },
+  };
+
+  await Promise.all([
+    handleMessageCreate(client as never, msg as never, ctx),
+    handleMessageCreate(client as never, msg as never, ctx),
+  ]);
+
+  assert.equal(replies.length, 1);
+  assert.match(String(replies[0].content), /tiket \*\*Buy\*\*/);
+  const orderRule = ctx.getStore().autoResponders.find((r) => r.id === 'ar-order');
+  assert.equal(orderRule?.hitCount, 1);
+});
+
+test('handleGuildMemberAdd sends bolded Welcome + banner & Inviter log, and /welcome, /invites, /inviter-test work', async (t) => {
+  const previousFetch = global.fetch;
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-welcome-inviter');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.welcomeChannelId = 'welcome-ch';
+  gData.welcomeBackgroundUrl = '';
+  gData.inviterChannelId = 'inviter-ch';
+  gData.inviteCounts = { 'inviter-1': 7 };
+
+  let inviteFetchCalls = 0;
+  (guild as unknown as { invites: { fetch: () => Promise<Map<string, { code: string; uses: number; inviter?: { id: string } }>> } }).invites = {
+    fetch: async () => {
+      inviteFetchCalls += 1;
+      return new Map([
+        ['abc123', { code: 'abc123', uses: inviteFetchCalls === 1 ? 0 : 1, inviter: { id: 'inviter-1' } }],
+      ]);
+    },
+  };
+
+  const welcomeSent: Array<Record<string, unknown>> = [];
+  const inviterSent: Array<Record<string, unknown>> = [];
+  guild.channels.cache.set('welcome-ch', {
+    id: 'welcome-ch',
+    name: 'welcome',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      welcomeSent.push(payload);
+      return { id: `w-${welcomeSent.length}` };
+    },
+  });
+  guild.channels.cache.set('inviter-ch', {
+    id: 'inviter-ch',
+    name: 'inviter-log',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      inviterSent.push(payload);
+      return { id: `i-${inviterSent.length}` };
+    },
+  });
+
+  // Prime invite snapshot with first member (unknown delta), then test second member attributed to inviter-1
+  const member1 = {
+    id: 'member-init',
+    displayName: 'InitUser',
+    guild,
+    user: { id: 'member-init', username: 'InitUser', tag: 'InitUser#0001', displayAvatarURL: () => 'https://cdn.example/a.png' },
+  };
+  await handleGuildMemberAdd(client as never, member1 as never, ctx);
+  assert.equal(welcomeSent.length, 1);
+  assert.match(String(welcomeSent[0].content), /\*\*𝑾𝒆𝒍𝒄𝒐𝒎𝒆, <@member-init>!\*\*/);
+  assert.match(String(welcomeSent[0].content), /\*\*To the Royal House Vallencourt\.\*\*/);
+  assert.equal((welcomeSent[0].files as unknown[]).length, 1);
+  assert.equal(inviterSent.length, 1);
+  assert.match(String(inviterSent[0].content), /tidak diketahui/);
+
+  const member2 = {
+    id: 'erik-id',
+    displayName: 'erik',
+    guild,
+    user: { id: 'erik-id', username: 'erik', tag: 'erik#0001', displayAvatarURL: () => 'https://cdn.example/a2.png' },
+  };
+  await handleGuildMemberAdd(client as never, member2 as never, ctx);
+  assert.equal(welcomeSent.length, 2);
+  assert.equal(inviterSent.length, 2);
+  assert.match(String(inviterSent[1].content), /Welcome to Royal House Vallencourt/);
+  assert.match(String(inviterSent[1].content), /<@erik-id>/);
+  assert.match(String(inviterSent[1].content), /<@inviter-1>/);
+  assert.match(String(inviterSent[1].content), /Total Invite :\*\* 8/);
+
+  // /invites checks user total
+  let invitesReply: Record<string, unknown> | undefined;
+  await handleSlashCommand(
+    client as never,
+    {
+      commandName: 'invites',
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      options: { getUser: () => ({ id: 'inviter-1', tag: 'Pacar viee#0001' }) },
+      reply: async (p: Record<string, unknown>) => {
+        invitesReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(invitesReply?.content), /\*\*8\*\* undangan tercatat/);
+
+  // /welcome test + /inviter-test send preview messages
+  let welcomeTestReply: Record<string, unknown> | undefined;
+  const welcomeTestInt = {
+    commandName: 'welcome',
+    guild,
+    channelId: 'welcome-ch',
+    deferred: false,
+    user: { id: 'admin-1', username: 'Admin', tag: 'Admin#0001' },
+    member: makeAdminMember(guild.id, 'admin-1'),
+    options: {
+      getSubcommand: () => 'test',
+      getUser: () => ({ id: 'raptor-1', username: 'raptorrr', tag: 'raptorrr#0001', displayAvatarURL: () => 'https://cdn.example/r.png' }),
+    },
+    deferReply: async () => {
+      welcomeTestInt.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      welcomeTestReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      welcomeTestReply = p;
+    },
+  };
+  await handleSlashCommand(client as never, welcomeTestInt as never, ctx);
+  assert.match(String(welcomeTestReply?.content), /Pratinjau Welcome/);
+  assert.equal(welcomeSent.length, 3);
+
+  let inviterTestReply: Record<string, unknown> | undefined;
+  const inviterTestInt = {
+    commandName: 'inviter-test',
+    guild,
+    channelId: 'inviter-ch',
+    deferred: false,
+    user: { id: 'admin-1', username: 'Admin', tag: 'Admin#0001' },
+    member: makeAdminMember(guild.id, 'admin-1'),
+    options: {
+      getUser: (name: string) =>
+        name === 'pembeli'
+          ? null
+          : name === 'pengundang'
+            ? { id: 'inviter-1', username: 'Pacarviee', tag: 'Pacar viee#0001' }
+            : { id: 'erik-id', username: 'erik', tag: 'erik#0001' },
+    },
+    deferReply: async () => {
+      inviterTestInt.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      inviterTestReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      inviterTestReply = p;
+    },
+  };
+  await handleSlashCommand(client as never, inviterTestInt as never, ctx);
+  assert.match(String(inviterTestReply?.content), /Contoh Inviter Log/);
+  assert.equal(inviterSent.length, 3);
+});
+
+test('manual product publishes to chosen channel, Buy auto-creates format + QRIS invoice, and requesting kris sends saved QRIS', async (t) => {
+  const previousFetch = global.fetch;
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  const fetchedUrls: string[] = [];
+  global.fetch = async (input: string | URL | Request) => {
+    fetchedUrls.push(String(input));
+    return new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  };
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-manual-product-flow');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.qrisImageUrl = 'https://cdn.example/server-default-qris.png';
+  gData.ticket.purchaseCategoryId = 'cat-purchase-prod';
+
+  const product = {
+    id: 'prod-comp-01',
+    code: 'COMP-01',
+    name: 'Completed Pack',
+    price: 15000,
+    description: 'Semua fitur Advanced\nSetup ticket system dasar\nEmbed rules & informasi',
+    imageUrl: '',
+    channelId: 'showcase-ch',
+    footer: 'Powered by Vienna • Support Server',
+    sellerQrisUrl: 'https://cdn.example/seller-own-qris.png',
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(product);
+
+  const showcaseSent: Array<Record<string, unknown>> = [];
+  guild.channels.cache.set('showcase-ch', {
+    id: 'showcase-ch',
+    name: 'showcase-pack',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      showcaseSent.push(payload);
+      return { id: 'prod-card-msg-1' };
+    },
+  });
+
+  const published = await publishManualProductCard({
+    client: client as never,
+    guild: guild as never,
+    store: ctx.getStore(),
+    gData,
+    product,
+    channelId: 'showcase-ch',
+    ctx,
+  });
+  assert.equal(published.messageId, 'prod-card-msg-1');
+  assert.equal(showcaseSent.length, 1);
+  const prodCardJson = JSON.stringify((showcaseSent[0].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
+  assert.match(prodCardJson, /Completed Pack/);
+  assert.match(prodCardJson, /Rp15\.000/);
+  assert.match(prodCardJson, /COMP-01/);
+  assert.match(prodCardJson, /vienna_pricelist_buy:prod-comp-01/);
+
+  const ticketChannelMsgs: Array<Record<string, unknown>> = [];
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async () => ({
+      id: 'ticket-prod-1',
+      name: 'purchase-buyer-comp',
+      url: `https://discord.com/channels/${guild.id}/ticket-prod-1`,
+      send: async (payload: Record<string, unknown>) => {
+        ticketChannelMsgs.push(payload);
+        return { id: `tmsg-${ticketChannelMsgs.length}` };
+      },
+    });
+
+  // 1. Click Buy on the manual product card -> auto welcome + purchase format + auto invoice
+  let buyReply: Record<string, unknown> | undefined;
+  const buyInt = {
+    customId: 'vienna_pricelist_buy:prod-comp-01',
+    guild,
+    deferred: false,
+    replied: false,
+    user: { id: 'buyer-comp', username: 'BuyerComp', tag: 'BuyerComp#0001' },
+    member: { id: 'buyer-comp', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInt.deferred = true;
+    },
+    editReply: async (p: Record<string, unknown>) => {
+      buyReply = p;
+    },
+    reply: async (p: Record<string, unknown>) => {
+      buyReply = p;
+    },
+  };
+  await handleButton(client as never, buyInt as never, ctx);
+  assert.match(String(buyReply?.content), /<#ticket-prod-1>/);
+  assert.equal(ticketChannelMsgs.length, 1);
+  const welcomeJson = JSON.stringify((ticketChannelMsgs[0].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
+  assert.match(welcomeJson, /FORMAT PEMBELIAN/);
+  assert.match(welcomeJson, /COMP-01/);
+  assert.match(welcomeJson, /Completed Pack/);
+  assert.match(welcomeJson, /Rp 15\.000/);
+  assert.match(welcomeJson, /vienna_ticket_qris:/);
+
+  assert.equal(gData.invoices.length, 1);
+  assert.equal(gData.invoices[0].product, 'Completed Pack [COMP-01]');
+  assert.equal(gData.invoices[0].amount, 15000);
+  assert.equal(gData.invoices[0].status, 'unpaid');
+
+  // 2. Buyer asks "minta kode pembayaran kris" inside the ticket -> auto sends saved QRIS + proof button
+  await handleMessageCreate(
+    client as never,
+    {
+      id: `msg-kris-${Date.now()}`,
+      guild,
+      channelId: 'ticket-prod-1',
+      channel: {
+        id: 'ticket-prod-1',
+        name: 'purchase-buyer-comp',
+        send: async (payload: Record<string, unknown>) => {
+          ticketChannelMsgs.push(payload);
+          return { id: `tmsg-${ticketChannelMsgs.length}` };
+        },
+      },
+      content: 'kak minta kode pembayaran kris nya dong',
+      attachments: new Map(),
+      mentions: { users: new Map(), roles: new Map() },
+      author: { id: 'buyer-comp', bot: false, tag: 'BuyerComp#0001' },
+      member: null,
+      reply: async () => ({ id: 'ignored' }),
+    } as never,
+    ctx
+  );
+
+  assert.equal(ticketChannelMsgs.length, 2);
+  const qrisCardJson = JSON.stringify((ticketChannelMsgs[1].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
+  assert.match(qrisCardJson, /QRIS PAYMENT/);
+  assert.match(qrisCardJson, /Completed Pack \[COMP-01\]/);
+  assert.match(qrisCardJson, /vienna_qris_submit:/);
+  assert.equal((ticketChannelMsgs[1].files as unknown[]).length, 1);
+  assert.ok(fetchedUrls.includes('https://cdn.example/seller-own-qris.png'));
+  assert.ok(!fetchedUrls.includes('https://cdn.example/server-default-qris.png'));
+  assert.match(qrisCardJson, /QRIS Penanggung Jawab Produk/);
+  assert.equal(gData.invoices.length, 1);
+});
+
+test('handleGuildMemberAdd prevents duplicate welcomes across concurrent events or recent channel messages', async (t) => {
+  const previousFetch = global.fetch;
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-welcome-dedup');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.welcomeChannelId = 'welcome-dedup-ch';
+  gData.welcomeBackgroundUrl = '';
+
+  const sentMessages: Array<{ id: string; createdTimestamp: number; author: { id: string }; content: string }> = [];
+  guild.channels.cache.set('welcome-dedup-ch', {
+    id: 'welcome-dedup-ch',
+    name: 'welcome',
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => new Map(sentMessages.map((m) => [m.id, m])),
+    },
+    send: async (payload: Record<string, unknown>) => {
+      const msg = {
+        id: `w-msg-${sentMessages.length + 1}`,
+        createdTimestamp: Date.now(),
+        author: { id: client.user.id },
+        content: String(payload.content ?? ''),
+      };
+      sentMessages.push(msg);
+      return msg;
+    },
+  });
+
+  const memberA = {
+    id: 'dedup-user-a',
+    displayName: 'Ndut',
+    guild,
+    user: { id: 'dedup-user-a', username: 'ndut', tag: 'ndut#0001', displayAvatarURL: () => 'https://cdn.example/a.png' },
+  };
+  await Promise.all([
+    handleGuildMemberAdd(client as never, memberA as never, ctx),
+    handleGuildMemberAdd(client as never, memberA as never, ctx),
+  ]);
+  assert.equal(sentMessages.length, 1);
+
+  sentMessages.push({
+    id: 'external-bot-msg',
+    createdTimestamp: Date.now(),
+    author: { id: client.user.id },
+    content: '**𝑾𝒆𝒍𝒄𝒐𝒎𝒆, <@dedup-user-b>!**\n**To the Royal House Vallencourt.**',
+  });
+  const memberB = {
+    id: 'dedup-user-b',
+    displayName: 'OtherUser',
+    guild,
+    user: { id: 'dedup-user-b', username: 'other', tag: 'other#0001', displayAvatarURL: () => 'https://cdn.example/b.png' },
+  };
+  await handleGuildMemberAdd(client as never, memberB as never, ctx);
+  assert.equal(sentMessages.length, 2);
+});
+
+test('Google Drive public link resolves to direct image, private HTML returns helpful error, and scenic welcome renders 735x250', async (t) => {
+  const previousFetch = global.fetch;
+  t.after(() => {
+    global.fetch = previousFetch;
+  });
+
+  global.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('PUBLIC_DRIVE_ID')) {
+      return new Response('', { headers: { 'content-type': 'image/png' } });
+    }
+    return new Response('<html>Sign in</html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  };
+
+  const okDrive = await resolveImageOrPinterestUrl('https://drive.google.com/file/d/PUBLIC_DRIVE_ID_12345/view?usp=drive_link');
+  assert.equal(okDrive.ok, true);
+  assert.match(String(okDrive.imageUrl), /lh3\.googleusercontent\.com\/d\/PUBLIC_DRIVE_ID_12345/);
+
+  const privateDrive = await resolveImageOrPinterestUrl('https://drive.google.com/file/d/PRIVATE_DRIVE_ID_123/view?usp=drive_link');
+  assert.equal(privateDrive.ok, false);
+  assert.match(String(privateDrive.error), /Siapa saja yang memiliki link|Anyone with the link/i);
+
+  const pixel = createCanvas(2, 2).toBuffer('image/png');
+  global.fetch = async () => new Response(new Uint8Array(pixel), { headers: { 'content-type': 'image/png' } });
+  const scenicBuf = await renderWelcomeBannerBuffer(
+    {
+      displayName: 'Ndut Sipetani',
+      user: { username: 'ciikooo_', displayAvatarURL: () => 'https://cdn.example/avatar.png' },
+    } as never,
+    ''
+  );
+  const img = await loadImage(scenicBuf);
+  assert.equal(img.width, 735);
+  assert.equal(img.height, 250);
+});
+
+test('Vercel two-way bridge verifies secrets in constant time, rejects private SSRF URLs, and masks secrets', () => {
+  assert.equal(verifyBridgeSecret('super-secret-token-1234', 'super-secret-token-1234'), true);
+  assert.equal(verifyBridgeSecret('wrong-secret-token-1234', 'super-secret-token-1234'), false);
+  assert.equal(verifyBridgeSecret('', 'super-secret-token-1234'), false);
+
+  assert.equal(isSafeHttpsUrl('http://localhost:3000'), null);
+  assert.equal(isSafeHttpsUrl('https://127.0.0.1/api'), null);
+  assert.equal(isSafeHttpsUrl('https://169.254.169.254/latest'), null);
+  assert.ok(isSafeHttpsUrl('https://vienna-dashboard.vercel.app'));
+
+  const store = structuredClone(DEFAULT_STORE);
+  store.bridgeConfig = {
+    enabled: true,
+    vercelAppUrl: 'https://vienna-dashboard.vercel.app',
+    deployHookUrl: 'https://api.vercel.com/v1/integrations/deploy/prj_123/secret9999',
+    autoSyncOnChange: true,
+    syncSecret: 'abcd1234efgh5678ijkl',
+    lastSyncAt: null,
+    lastSyncDirection: null,
+    lastSyncStatus: null,
+    lastSyncMessage: null,
+  };
+
+  const sanitized = sanitizeBridgeStatus(store, 'https://ais-dev-example.run.app');
+  assert.equal(sanitized.hasSyncSecret, true);
+  assert.equal(sanitized.syncSecretHint, '••••ijkl');
+  assert.equal(sanitized.hasDeployHook, true);
+  assert.equal(sanitized.deployHookHint, '••••9999');
+  assert.equal(JSON.stringify(sanitized).includes('abcd1234efgh5678ijkl'), false);
+
+  const exported = buildExportBundle(store, 'guild-test');
+  assert.equal(JSON.stringify(exported).includes('abcd1234efgh5678ijkl'), false);
+  assert.equal(JSON.stringify(exported).includes('secret9999'), false);
+});
+
+test('fetchCachedImageAttachment refreshes expired Discord CDN URLs via bot token and caches result', async (t) => {
+  const previousFetch = global.fetch;
+  const previousToken = process.env.DISCORD_BOT_TOKEN;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+
+  const pixel = createCanvas(4, 4).toBuffer('image/png');
+  const expiredUrl = `https://cdn.discordapp.com/attachments/1512484369431003198/1561741774005993512/test-${Date.now()}.gif?ex=expired&is=expired&hm=abc`;
+  const refreshedUrl = 'https://cdn.discordapp.com/attachments/1512484369431003198/1561741774005993512/test-fresh.gif?ex=fresh&is=fresh&hm=xyz';
+
+  const seenUrls: string[] = [];
+  global.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url === expiredUrl) {
+      return new Response('This content is no longer available.', { status: 404 });
+    }
+    if (url === 'https://discord.com/api/v10/attachments/refresh-urls') {
+      return new Response(
+        JSON.stringify({
+          refreshed_urls: [{ original: expiredUrl, refreshed: refreshedUrl }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url === refreshedUrl) {
+      return new Response(new Uint8Array(pixel), { status: 200, headers: { 'content-type': 'image/gif' } });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  t.after(() => {
+    global.fetch = previousFetch;
+    if (previousToken === undefined) {
+      delete process.env.DISCORD_BOT_TOKEN;
+    } else {
+      process.env.DISCORD_BOT_TOKEN = previousToken;
+    }
+  });
+
+  const prefix = `cdn-refresh-${Date.now()}`;
+  const att = await fetchCachedImageAttachment(expiredUrl, prefix, 'welcome-bg');
+  assert.ok(att);
+  assert.equal(att.name, 'welcome-bg.gif');
+  assert.ok(seenUrls.includes('https://discord.com/api/v10/attachments/refresh-urls'));
+  assert.ok(seenUrls.includes(refreshedUrl));
+});
+
+test('music engine detects YouTube, Spotify, SoundCloud, direct audio, search queries, and rejects unsafe URLs', () => {
+  assert.equal(detectMusicQueryKind('https://www.youtube.com/watch?v=dQw4w9WgXcQ').kind, 'youtube_video');
+  assert.equal(detectMusicQueryKind('https://youtu.be/dQw4w9WgXcQ').kind, 'youtube_video');
+  assert.equal(
+    detectMusicQueryKind('https://www.youtube.com/playlist?list=PL123456789').kind,
+    'youtube_playlist'
+  );
+
+  const spTrack = detectMusicQueryKind('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT');
+  assert.equal(spTrack.kind, 'spotify');
+  if (spTrack.kind === 'spotify') {
+    assert.equal(spTrack.spotifyType, 'track');
+    assert.equal(spTrack.id, '4cOdK2wGLETKBW3PvgPWqT');
+  }
+
+  const spPlaylist = detectMusicQueryKind('https://open.spotify.com/intl-id/playlist/37i9dQZF1DXcBWIGoYBM5M');
+  assert.equal(spPlaylist.kind, 'spotify');
+  if (spPlaylist.kind === 'spotify') {
+    assert.equal(spPlaylist.spotifyType, 'playlist');
+    assert.equal(spPlaylist.id, '37i9dQZF1DXcBWIGoYBM5M');
+  }
+
+  assert.equal(detectMusicQueryKind('https://soundcloud.com/artist/track-name').kind, 'soundcloud');
+  assert.equal(detectMusicQueryKind('https://cdn.example.com/audio/song.mp3').kind, 'direct_audio');
+  assert.equal(detectMusicQueryKind('komang raim laode').kind, 'search');
+
+  assert.equal(detectMusicQueryKind('http://localhost:3000/song.mp3').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('https://127.0.0.1/audio.mp3').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('https://169.254.169.254/latest/meta-data').kind, 'invalid_url');
+  assert.equal(detectMusicQueryKind('file:///etc/passwd').kind, 'invalid_url');
+});
+
+test('parseSpotifyEmbedHtml extracts track and playlist items and formats duration safely', () => {
+  const trackHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              title: 'Komang',
+              artists: [{ name: 'Raim Laode' }],
+              duration: 222000,
+              visualIdentity: { image: [{ url: 'https://i.scdn.co/image/abc123' }] },
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+
+  const tracks = parseSpotifyEmbedHtml(trackHtml, 'track');
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].title, 'Komang');
+  assert.equal(tracks[0].artist, 'Raim Laode');
+  assert.equal(tracks[0].durationSec, 222);
+  assert.equal(formatSeconds(222), '3:42');
+  assert.equal(formatSeconds(3725), '1:02:05');
+
+  const playlistHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              trackList: [
+                { title: 'Song One', subtitle: 'Artist A', duration: 180000 },
+                { title: 'Song Two', subtitle: 'Artist B', duration: 200000 },
+              ],
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+  const playlistTracks = parseSpotifyEmbedHtml(playlistHtml, 'playlist');
+  assert.equal(playlistTracks.length, 2);
+  assert.equal(playlistTracks[1].title, 'Song Two');
+  assert.equal(playlistTracks[1].artist, 'Artist B');
+});
+
+test('music slash commands are registered and idle guild snapshot + controls respond safely', () => {
+  const names = buildViennaSlashCommands().map((c) => c.name);
+  for (const cmd of [
+    'join',
+    'leave',
+    'play',
+    'pause',
+    'resume',
+    'skip',
+    'stop',
+    'queue',
+    'nowplaying',
+    'volume',
+    'loop',
+    'shuffle',
+    'autoplay',
+  ]) {
+    assert.ok(names.includes(cmd), `Missing slash command /${cmd}`);
+  }
+
+  const snap = getMusicSnapshot('non-existent-guild');
+  assert.equal(snap.connected, false);
+  assert.equal(snap.autoplay, true);
+  assert.equal(controlMusic('non-existent-guild', 'skip').ok, false);
+  assert.ok(buildNowPlayingEmbed(snap).toJSON().title);
+  assert.ok(buildQueueEmbed(snap).toJSON().title);
+  const rows = buildMusicControlRows(snap);
+  assert.equal(rows.length, 2);
+  assert.match(JSON.stringify(rows[1].toJSON()), /music:autoplay/);
+  assert.match(JSON.stringify(rows[1].toJSON()), /Autoplay: ON/);
+
+  // Test m!p multi-line command with YouTube Mix / Radio URL (like screenshot)
+  const parsedMulti = parseMusicPrefixCommand(
+    'm!p\nhttps://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
+    '!'
+  );
+  assert.deepEqual(parsedMulti, {
+    prefixUsed: 'm!',
+    trigger: 'p',
+    arg: 'https://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('!autoplay off', '!'), {
+    prefixUsed: '!',
+    trigger: 'autoplay',
+    arg: 'off',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('g!play https://open.spotify.com/track/12345', '!'), {
+    prefixUsed: 'g!',
+    trigger: 'play',
+    arg: 'https://open.spotify.com/track/12345',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('G!skip', '!'), {
+    prefixUsed: 'g!',
+    trigger: 'skip',
+    arg: '',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('g!247 on', '!'), {
+    prefixUsed: 'g!',
+    trigger: '247',
+    arg: 'on',
+  });
+  assert.equal(parseMusicPrefixCommand('m!halo', '!'), null);
+  assert.equal(parseMusicPrefixCommand('g!halo', '!'), null);
+
+  const detectedRadio = detectMusicQueryKind(
+    'https://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1'
+  );
+  assert.equal(detectedRadio.kind, 'youtube_playlist');
+  if (detectedRadio.kind === 'youtube_playlist') {
+    assert.equal(detectedRadio.isRadio, true);
+    assert.equal(detectedRadio.seedVideoId, 'f2lD7clyD3E');
+  }
+});
+
+test('seller helpers sanitize names, resolve guild members, and authorize ticket actions', async () => {
+  assert.equal(sanitizeSellerName('  @everyone  Penjual   Utama @here '), 'everyone Penjual Utama here');
+
+  const sellerMember = {
+    id: '222333444555666777',
+    displayName: 'Kak Rina',
+    nickname: 'Rina Store',
+    user: { username: 'rina_seller', tag: 'rina_seller#0', globalName: 'Rina Global' },
+  };
+  const cacheMap = new Map<string, typeof sellerMember>([[sellerMember.id, sellerMember]]);
+  const mockGuild = {
+    members: {
+      cache: {
+        get: (id: string) => cacheMap.get(id),
+        find: (fn: (m: typeof sellerMember) => boolean) => {
+          for (const m of cacheMap.values()) {
+            if (fn(m)) return m;
+          }
+          return undefined;
+        },
+      },
+    },
+  };
+
+  assert.equal((await resolveSellerMember(mockGuild as never, '@rina_seller')).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, 'Kak Rina')).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, sellerMember.id)).userId, sellerMember.id);
+  assert.equal((await resolveSellerMember(mockGuild as never, '@everyone')).userId, null);
+  assert.equal((await resolveSellerMember(mockGuild as never, 'tidak_ada')).userId, null);
+
+  const gData = ensureGuildData(structuredClone(DEFAULT_STORE), 'guild-seller-auth');
+  gData.adminRoleId = '999888777666555444';
+
+  const ticket = { sellerUserId: sellerMember.id };
+  assert.equal(isTicketSellerOrAdmin(makeAdminMember('guild-seller-auth', 'admin-1') as never, ticket, gData), true);
+  assert.equal(
+    isTicketSellerOrAdmin({ id: sellerMember.id, permissions: '0', roles: [] } as never, ticket, gData),
+    true
+  );
+  assert.equal(
+    isTicketSellerOrAdmin({ id: 'random-user', permissions: '0', roles: [] } as never, ticket, gData),
+    false
+  );
+});
+
+test('product Buy button and dropdown assign seller, lock adminRoleId send permission, and allow seller close', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-seller-ticket');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.adminRoleId = '900000000000000001';
+  gData.ticket.purchaseCategoryId = 'cat-seller-1';
+
+  const sellerId = '800000000000000002';
+  const sellerMember = {
+    id: sellerId,
+    displayName: 'Seller Budi',
+    nickname: 'Budi',
+    user: { username: 'budi_store', tag: 'budi_store#0', globalName: 'Budi Store' },
+  };
+  const memberCache = new Map<string, typeof sellerMember>([[sellerId, sellerMember]]);
+  (guild as unknown as Record<string, unknown>).members = {
+    cache: {
+      get: (id: string) => memberCache.get(id),
+      find: (fn: (m: typeof sellerMember) => boolean) => {
+        for (const m of memberCache.values()) {
+          if (fn(m)) return m;
+        }
+        return undefined;
+      },
+    },
+  };
+
+  const product = {
+    id: 'prod-seller-1',
+    code: 'NITRO-1',
+    name: 'Nitro Boost 1 Bulan',
+    price: 35000,
+    description: 'Garansi penuh\nProses cepat',
+    imageUrl: '',
+    channelId: 'ch-catalog',
+    footer: 'Powered by Vienna',
+    sellerName: '@budi_store',
+    sellerUserId: undefined,
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(product);
+
+  const cardJson = JSON.stringify(
+    buildManualProductCardPayload({ client: client as never, guild: guild as never, product, mediaUrl: null }).toJSON()
+  );
+  assert.match(cardJson, /Penanggung Jawab: \*\*@budi_store\*\*/);
+
+  const createdChannels: Array<Record<string, unknown>> = [];
+  const ticketMessages: Array<Record<string, unknown>> = [];
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async (opts: Record<string, unknown>) => {
+      createdChannels.push(opts);
+      return {
+        id: 'ch-seller-ticket-1',
+        url: `https://discord.com/channels/${guild.id}/ch-seller-ticket-1`,
+        send: async (payload: Record<string, unknown>) => {
+          ticketMessages.push(payload);
+          return { id: 'msg-welcome-seller-1' };
+        },
+      };
+    };
+
+  const buyInteraction = {
+    customId: `vienna_pricelist_buy:${product.id}`,
+    guild,
+    deferred: false,
+    replied: false,
+    message: { components: [] },
+    user: { id: 'buyer-55', username: 'BuyerLima', tag: 'BuyerLima#0001' },
+    member: { id: 'buyer-55', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInteraction.deferred = true;
+    },
+    editReply: async () => {},
+    reply: async () => {},
+  };
+
+  await handleButton(client as never, buyInteraction as never, ctx);
+
+  assert.equal(createdChannels.length, 1);
+  const overwrites = createdChannels[0].permissionOverwrites as Array<{ id: string; allow?: bigint[]; deny?: bigint[] }>;
+  const sellerOw = overwrites.find((o) => o.id === sellerId);
+  const adminRoleOw = overwrites.find((o) => o.id === gData.adminRoleId);
+  assert.ok(sellerOw?.allow?.includes(PermissionFlagsBits.ViewChannel));
+  assert.ok(sellerOw?.allow?.includes(PermissionFlagsBits.SendMessages));
+  assert.ok(adminRoleOw?.allow?.includes(PermissionFlagsBits.ViewChannel));
+  assert.ok(adminRoleOw?.deny?.includes(PermissionFlagsBits.SendMessages));
+
+  const savedTicket = gData.activeTickets[0];
+  assert.equal(savedTicket.sellerUserId, sellerId);
+  assert.equal(savedTicket.sellerName, '@budi_store');
+  assert.equal(savedTicket.productCode, 'NITRO-1');
+  assert.equal(gData.invoices[0].sellerUserId, sellerId);
+  assert.equal(gData.invoices[0].sellerName, '@budi_store');
+
+  const welcomePayload = ticketMessages[0];
+  assert.match(JSON.stringify(welcomePayload.components), new RegExp(`<@${sellerId}>`));
+  const allowedMentions = welcomePayload.allowedMentions as { users: string[]; parse: string[] };
+  assert.deepEqual(allowedMentions.parse, []);
+  assert.ok(allowedMentions.users.includes('buyer-55'));
+  assert.ok(allowedMentions.users.includes(sellerId));
+
+  // Unrelated member cannot close
+  let deniedClose = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${savedTicket.code}`,
+      guild,
+      channelId: savedTicket.channelId,
+      user: { id: 'other-user', tag: 'Other#0001' },
+      member: { id: 'other-user', guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        deniedClose = String(p.content);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(deniedClose, /Penanggung Jawab/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 1);
+
+  // Assigned seller CAN close
+  let sellerClose = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${savedTicket.code}`,
+      guild,
+      channelId: savedTicket.channelId,
+      user: { id: sellerId, tag: 'budi_store#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: unknown) => {
+        sellerClose = String(p);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(sellerClose, /Tiket ditutup/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 0);
+
+  // Dropdown selection in an existing open purchase ticket locks channel to seller
+  const editedOverwrites: Array<{ id: string; perms: Record<string, boolean> }> = [];
+  let selectReply: Record<string, unknown> | undefined;
+  ctx.getStore().guilds[guild.id].activeTickets.push({
+    code: 'SEL999',
+    channelId: 'ch-open-select',
+    userId: 'buyer-66',
+    username: 'BuyerEnam',
+    type: 'purchase',
+    createdAt: Date.now(),
+  });
+  await handleStringSelect(
+    {
+      customId: 'vienna_ticket_product_select:SEL999',
+      guild,
+      channelId: 'ch-open-select',
+      channel: {
+        permissionOverwrites: {
+          edit: async (id: string, perms: Record<string, boolean>) => {
+            editedOverwrites.push({ id, perms });
+          },
+        },
+      },
+      values: [product.id],
+      user: { id: 'buyer-66', username: 'BuyerEnam', tag: 'BuyerEnam#0001' },
+      reply: async (p: Record<string, unknown>) => {
+        selectReply = p;
+      },
+    } as never,
+    ctx
+  );
+
+  assert.equal(editedOverwrites.length, 2);
+  assert.equal(editedOverwrites[0].id, sellerId);
+  assert.equal(editedOverwrites[0].perms.SendMessages, true);
+  assert.equal(editedOverwrites[1].id, gData.adminRoleId);
+  assert.equal(editedOverwrites[1].perms.SendMessages, false);
+  assert.match(String(selectReply?.content), new RegExp(`<@${sellerId}>`));
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.find((t) => t.code === 'SEL999')?.sellerUserId, sellerId);
+});
+
+test('buildFfmpegOpusArgs uses native libopus Ogg, HLS-safe flags, and strict protocol whitelist', () => {
+  const hlsArgs = buildFfmpegOpusArgs(
+    { kind: 'url', url: 'https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8?exp=1' },
+    85
+  );
+  assert.ok(hlsArgs.includes('libopus'));
+  assert.ok(hlsArgs.includes('ogg'));
+  assert.ok(hlsArgs.includes('-rw_timeout'));
+  assert.ok(hlsArgs.includes('-http_seekable'));
+  assert.ok(hlsArgs.includes('-http_persistent'));
+  assert.equal(hlsArgs[hlsArgs.indexOf('-http_persistent') + 1], '0');
+  assert.ok(!hlsArgs.includes('-reconnect_streamed'));
+  const hlsWhitelistIdx = hlsArgs.indexOf('-protocol_whitelist');
+  assert.ok(hlsWhitelistIdx >= 0);
+  assert.equal(hlsArgs[hlsWhitelistIdx + 1], 'https,tls,tcp,crypto,http,httpproxy');
+  assert.ok(!hlsArgs[hlsWhitelistIdx + 1].includes('file'));
+
+  const directArgs = buildFfmpegOpusArgs({ kind: 'url', url: 'https://cdn.example.com/audio/track.mp3' }, 85);
+  assert.ok(directArgs.includes('-reconnect'));
+  assert.ok(directArgs.includes('-reconnect_streamed'));
+  assert.ok(directArgs.includes('libopus'));
+  assert.ok(directArgs.includes('ogg'));
+  assert.ok(directArgs.includes('volume=0.85'));
+  const directWhitelistIdx = directArgs.indexOf('-protocol_whitelist');
+  assert.ok(directWhitelistIdx >= 0);
+  assert.equal(directArgs[directWhitelistIdx + 1], 'https,tls,tcp,crypto,http,httpproxy');
+  assert.ok(!directArgs[directWhitelistIdx + 1].includes('file'));
+
+  const pipeArgs = buildFfmpegOpusArgs({ kind: 'pipe' }, 120);
+  assert.ok(pipeArgs.includes('pipe:0'));
+  assert.ok(pipeArgs.includes('libopus'));
+  assert.ok(pipeArgs.includes('ogg'));
+  assert.ok(pipeArgs.includes('volume=1.20'));
+});
+
+test('seller QRIS overrides server QRIS, never leaks server QRIS when missing, and QRIS/ticket buttons deduplicate', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-seller-qris');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.qrisImageUrl = 'https://cdn.example.com/server-discord-qris.png';
+
+  const prodWithQris = {
+    id: 'prod-qris-1',
+    code: 'QRIS1',
+    name: 'Akun Premium',
+    price: 50000,
+    description: 'Siap pakai',
+    imageUrl: '',
+    channelId: 'ch-cat',
+    footer: 'Vienna',
+    sellerName: '@penjual_a',
+    sellerUserId: '123456789012345678',
+    sellerQrisUrl: '/api/bot/assets/sellerqrisurl-abc123def456.png',
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  const prodWithoutQris = {
+    id: 'prod-qris-2',
+    code: 'QRIS2',
+    name: 'Jasa Edit',
+    price: 25000,
+    description: 'Cepat',
+    imageUrl: '',
+    channelId: 'ch-cat',
+    footer: 'Vienna',
+    sellerName: '@penjual_b',
+    sellerUserId: '223456789012345678',
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(prodWithQris, prodWithoutQris);
+
+  const cfgWithSellerQris = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-1',
+      ticketCode: 'TK1',
+      channelId: 'ch-t1',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-1',
+      submittedById: null,
+      product: 'Akun Premium [QRIS1]',
+      productId: prodWithQris.id,
+      productCode: prodWithQris.code,
+      amount: 50000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgWithSellerQris.source, 'seller');
+  assert.equal(cfgWithSellerQris.url, prodWithQris.sellerQrisUrl);
+
+  // When a catalog product has NO seller QRIS, do NOT fall back to the server Discord QRIS.
+  const cfgMissingSellerQris = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-2',
+      ticketCode: 'TK2',
+      channelId: 'ch-t2',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-2',
+      submittedById: null,
+      product: 'Jasa Edit [QRIS2]',
+      productId: prodWithoutQris.id,
+      productCode: prodWithoutQris.code,
+      amount: 25000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgMissingSellerQris.source, 'seller_missing');
+  assert.equal(cfgMissingSellerQris.url, '');
+
+  // Ad-hoc invoice (no product) still uses store QRIS fallback.
+  const cfgAdHoc = resolveInvoiceQrisConfig({
+    guildId: guild.id,
+    gData,
+    invoice: {
+      id: 'inv-3',
+      ticketCode: 'TK3',
+      channelId: 'ch-t3',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'buyer-3',
+      submittedById: null,
+      product: 'Order Custom',
+      amount: 10000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(cfgAdHoc.source, 'store');
+  assert.equal(cfgAdHoc.url, gData.qrisImageUrl);
+
+  // Pressing the same QRIS button twice (or duplicate interaction ID) only sends 1 QRIS card.
+  let sentCount = 0;
+  const sentPayloads: Array<Record<string, unknown>> = [];
+  const fakeChannel = {
+    id: 'ch-dedupe-qris',
+    isTextBased: () => true,
+    send: async (payload: Record<string, unknown>) => {
+      sentCount += 1;
+      sentPayloads.push(payload);
+      await new Promise((r) => setTimeout(r, 25));
+      return { id: `msg-qris-${sentCount}` };
+    },
+  };
+  gData.invoices.push({
+    id: 'inv-dedupe',
+    ticketCode: 'TKD1',
+    channelId: fakeChannel.id,
+    invoiceMessageId: '',
+    reviewMessageId: null,
+    buyerId: 'buyer-dedupe',
+    submittedById: null,
+    product: 'Jasa Edit [QRIS2]',
+    productId: prodWithoutQris.id,
+    productCode: prodWithoutQris.code,
+    amount: 25000,
+    proofUrl: null,
+    status: 'unpaid',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+
+  const makeQrisButtonInteraction = (interactionId: string) => ({
+    id: interactionId,
+    customId: 'vienna_ticket_qris:inv-dedupe',
+    guild,
+    channelId: fakeChannel.id,
+    channel: fakeChannel,
+    user: { id: 'buyer-dedupe', tag: 'Buyer#1' },
+    member: { id: 'buyer-dedupe', guild, permissions: '0', roles: [] },
+    deferred: false,
+    replied: false,
+    isChatInputCommand: () => false,
+    isButton: () => true,
+    isModalSubmit: () => false,
+    isChannelSelectMenu: () => false,
+    isRoleSelectMenu: () => false,
+    isStringSelectMenu: () => false,
+    isRepliable: () => true,
+    deferReply: async function () { this.deferred = true; },
+    editReply: async () => {},
+    reply: async function () { this.replied = true; },
+  });
+
+  // 1) Duplicate interaction ID ignored
+  await Promise.all([
+    handleInteractionCreate(client as never, makeQrisButtonInteraction('int-same-1') as never, ctx),
+    handleInteractionCreate(client as never, makeQrisButtonInteraction('int-same-1') as never, ctx),
+  ]);
+  assert.equal(sentCount, 1);
+
+  // 2) Rapid double click with different interaction IDs deduplicated within 5s window
+  await handleInteractionCreate(client as never, makeQrisButtonInteraction('int-rapid-2') as never, ctx);
+  assert.equal(sentCount, 1);
+  assert.match(JSON.stringify(sentPayloads[0].components), /QRIS penanggung jawab/);
+});
+
+test('music search filters out snipped previews and ranks full-length matching tracks ahead of 60s clips or compilations', () => {
+  assert.equal(isShortPreviewTitle('Tulus - Hati Hati Di Jalan (Preview 1 menit)', 'Tulus Hati Hati Di Jalan'), true);
+  assert.equal(isShortPreviewTitle('Tulus - Hati Hati Di Jalan (Preview 1 menit)', 'Hati Hati Di Jalan preview'), false);
+
+  // Reject SNIP / truncated / snipped transcoding tracks
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song A',
+      duration: 30_000,
+      full_duration: 210_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/1', format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    false
+  );
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song B',
+      duration: 240_000,
+      full_duration: 240_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/2', snipped: true, format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    false
+  );
+  assert.equal(
+    isFullLengthSoundCloudTrack({
+      title: 'Song C Full',
+      duration: 242_000,
+      full_duration: 242_000,
+      policy: 'ALLOW',
+      media: { transcodings: [{ url: 'https://api-v2.soundcloud.com/media/3', snipped: false, format: { protocol: 'hls', mime_type: 'audio/mp4' } }] },
+    }),
+    true
+  );
+
+  const fullScore = scoreTrackCandidate({
+    title: 'TULUS - Hati-Hati di Jalan',
+    durationSec: 242,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  const clipScore = scoreTrackCandidate({
+    title: 'TULUS - Hati-Hati di Jalan (60s Preview)',
+    durationSec: 60,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  const compilationScore = scoreTrackCandidate({
+    title: 'HATI HATI DI JALAN',
+    durationSec: 2760,
+    query: 'Tulus Hati Hati di Jalan',
+    expectedDurationSec: 245,
+  });
+  assert.ok(fullScore > clipScore);
+  assert.ok(fullScore > compilationScore);
+});
+
+test('Penanggung Jawab can ACC Produk and Close Ticket, unrelated members are blocked, and swapped-order pricelist names match catalog', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-pj-acc-close');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  gData.ticket.purchaseCategoryId = 'cat-pj-1';
+
+  const sellerId = '777000111222333444';
+  const product = {
+    id: 'prod-rbx-100',
+    code: 'RBX100',
+    name: '100 Robux Instan',
+    price: 20000,
+    description: 'Proses cepat via username',
+    imageUrl: '',
+    channelId: 'ch-pricelist',
+    footer: 'Vienna Store',
+    sellerName: '@penjual_robux',
+    sellerUserId: sellerId,
+    messageId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.products.push(product);
+
+  const ticketMessages: Array<Record<string, unknown>> = [];
+  let editedInvoiceMsg: Record<string, unknown> | undefined;
+  (guild.channels as unknown as { create: (opts: Record<string, unknown>) => Promise<Record<string, unknown>> }).create =
+    async () => ({
+      id: 'ch-pj-ticket-1',
+      url: `https://discord.com/channels/${guild.id}/ch-pj-ticket-1`,
+      isTextBased: () => true,
+      send: async (payload: Record<string, unknown>) => {
+        ticketMessages.push(payload);
+        return { id: 'msg-pj-welcome-1' };
+      },
+      messages: {
+        fetch: async (id: string) =>
+          id === 'msg-pj-welcome-1'
+            ? {
+                id,
+                edit: async (payload: Record<string, unknown>) => {
+                  editedInvoiceMsg = payload;
+                },
+              }
+            : null,
+      },
+    });
+
+  // Generic Buy button whose card text swaps word order: "Robux 100 Instan" vs catalog "100 Robux Instan"
+  const buyInteraction = {
+    customId: 'vienna_pricelist_buy',
+    guild,
+    deferred: false,
+    replied: false,
+    message: {
+      components: [
+        {
+          type: 17,
+          components: [{ type: 10, content: '## Robux 100 Instan\n`Rp 20.000`' }],
+        },
+      ],
+    },
+    user: { id: 'buyer-pj-1', username: 'Leonard', tag: 'Leonard#0001' },
+    member: { id: 'buyer-pj-1', guild, permissions: '0', roles: [] },
+    deferReply: async () => {
+      buyInteraction.deferred = true;
+    },
+    editReply: async () => {},
+    reply: async () => {},
+  };
+
+  await handleButton(client as never, buyInteraction as never, ctx);
+
+  assert.equal(gData.activeTickets.length, 1);
+  assert.equal(gData.invoices.length, 1);
+  const ticket = gData.activeTickets[0];
+  const inv = gData.invoices[0];
+  assert.equal(ticket.productCode, 'RBX100');
+  assert.equal(ticket.sellerUserId, sellerId);
+  assert.equal(ticket.sellerName, '@penjual_robux');
+
+  const welcomeJson = JSON.stringify(ticketMessages[0].components);
+  assert.match(welcomeJson, /vienna_qris_acc:/);
+  assert.match(welcomeJson, /ACC Produk/);
+  assert.doesNotMatch(welcomeJson, /Close Ticket \(Admin\)/);
+  assert.match(welcomeJson, /RBX100/);
+  assert.match(welcomeJson, new RegExp(`<@${sellerId}>`));
+
+  // Simulate an older ticket where sellerUserId was not persisted on activeTicket/invoice —
+  // getEffectiveSellerRef must still resolve it from the linked product.
+  delete ticket.sellerUserId;
+  delete inv.sellerUserId;
+  assert.equal(getEffectiveSellerRef(gData, ticket, inv)?.sellerUserId, sellerId);
+
+  const ticketChannelMock = {
+    id: ticket.channelId,
+    isTextBased: () => true,
+    messages: {
+      fetch: async (id: string) =>
+        id === inv.invoiceMessageId
+          ? {
+              id,
+              edit: async (payload: Record<string, unknown>) => {
+                editedInvoiceMsg = payload;
+              },
+            }
+          : null,
+    },
+  };
+
+  // Unrelated member CANNOT ACC
+  let deniedAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: 'stranger-1', tag: 'Stranger#0001' },
+      member: { id: 'stranger-1', guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        deniedAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(deniedAccReply?.content), /Hanya Penanggung Jawab produk atau Admin/);
+  assert.equal(inv.status, 'unpaid');
+
+  // Assigned Penanggung Jawab CAN ACC directly from the ticket
+  let pjAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        pjAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(inv.status, 'paid');
+  assert.match(String(pjAccReply?.content), /Penanggung Jawab/);
+  assert.match(JSON.stringify(pjAccReply?.components), /vienna_ticket_close:/);
+  assert.ok(editedInvoiceMsg);
+  assert.match(JSON.stringify(editedInvoiceMsg.components), /PAYMENT CONFIRMED/);
+  assert.match(JSON.stringify(editedInvoiceMsg.components), /vienna_ticket_close:/);
+
+  // Double-ACC is blocked without duplicating logs
+  const logCountAfterAcc = ctx.logs.length;
+  let dupAccReply: Record<string, unknown> | undefined;
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_qris_acc:${inv.id}`,
+      guild,
+      channelId: ticket.channelId,
+      channel: ticketChannelMock,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: Record<string, unknown>) => {
+        dupAccReply = p;
+      },
+    } as never,
+    ctx
+  );
+  assert.match(String(dupAccReply?.content), /sudah pernah di-ACC/);
+  assert.equal(ctx.logs.length, logCountAfterAcc);
+
+  // Assigned Penanggung Jawab CAN Close Ticket (resolved via product link)
+  let pjCloseReply = '';
+  await handleButton(
+    client as never,
+    {
+      customId: `vienna_ticket_close:${ticket.code}`,
+      guild,
+      channelId: ticket.channelId,
+      user: { id: sellerId, tag: 'penjual_robux#0' },
+      member: { id: sellerId, guild, permissions: '0', roles: [] },
+      reply: async (p: unknown) => {
+        pjCloseReply = String(p);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(pjCloseReply, /Tiket ditutup/);
+  assert.equal(ctx.getStore().guilds[guild.id].activeTickets.length, 0);
+});
+
+test('guildScanner reads categories, channels, NSFW flags, and sorted roles, and /server-scan persists snapshot', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('1555999888777666555');
+
+  const chMap = new Map<string, Record<string, unknown>>([
+    ['cat-1', { id: 'cat-1', name: 'Informasi', type: ChannelType.GuildCategory, rawPosition: 0 }],
+    ['ch-rules', { id: 'ch-rules', name: 'rules', type: ChannelType.GuildText, parentId: 'cat-1', rawPosition: 1, nsfw: false }],
+    ['ch-nsfw', { id: 'ch-nsfw', name: 'age-gated', type: ChannelType.GuildText, parentId: 'cat-1', rawPosition: 2, nsfw: true }],
+    ['vc-1', { id: 'vc-1', name: 'Lounge', type: ChannelType.GuildVoice, parentId: null, rawPosition: 3 }],
+  ]);
+  const roleMap = new Map<string, Record<string, unknown>>([
+    [guild.id, { id: guild.id, name: '@everyone', position: 0 }],
+    ['role-mod', { id: 'role-mod', name: 'Moderator', position: 5, hexColor: '#22c55e', hoist: true, managed: false, mentionable: true, members: { size: 3 } }],
+    ['role-owner', { id: 'role-owner', name: 'Owner', position: 10, hexColor: '#6366f1', hoist: true, managed: false, mentionable: false, members: { size: 1 } }],
+  ]);
+  (guild.channels as unknown as Record<string, unknown>).cache = chMap;
+  (guild.channels as unknown as Record<string, unknown>).fetch = async () => chMap;
+  (guild.roles as unknown as Record<string, unknown>).everyone = { id: guild.id };
+  (guild.roles as unknown as Record<string, unknown>).cache = roleMap;
+  (guild.roles as unknown as Record<string, unknown>).fetch = async () => roleMap;
+
+  const snap = await scanGuildStructure(guild as never, 'guild_join');
+  assert.equal(snap.trigger, 'guild_join');
+  assert.equal(snap.channels.length, 4);
+  assert.equal(snap.channels.find((c) => c.id === 'ch-rules')?.parentName, 'Informasi');
+  assert.equal(snap.channels.find((c) => c.id === 'ch-nsfw')?.nsfw, true);
+  assert.equal(snap.roles.length, 2);
+  assert.equal(snap.roles[0].name, 'Owner');
+  assert.equal(snap.roles[1].name, 'Moderator');
+
+  const summary = formatStructureSummary(snap);
+  assert.equal(summary.categoryCount, 1);
+  assert.equal(summary.textCount, 2);
+  assert.equal(summary.voiceCount, 1);
+  assert.match(summary.previewText, /Informasi/);
+  assert.match(summary.previewText, /@Owner/);
+
+  let scanReply = '';
+  await handleSlashCommand(
+    client as never,
+    {
+      commandName: 'server-scan',
+      guild,
+      user: { id: 'admin-1', tag: 'Admin#0001' },
+      member: makeAdminMember(guild.id, 'admin-1'),
+      deferReply: async () => {},
+      editReply: async (p: Record<string, unknown>) => {
+        scanReply = String(p.content);
+      },
+      reply: async (p: Record<string, unknown>) => {
+        scanReply = String(p.content);
+      },
+    } as never,
+    ctx
+  );
+  assert.match(scanReply, /Tersimpan/);
+  assert.equal(ctx.getStore().structureSnapshots?.[guild.id]?.channels.length, 4);
+});
+
+test('AutoMod blocks phishing, malware, porn links/media, image spam, and supports auto-escalation + message edits', async () => {
+  clearAutoModTransientState();
+  const baseAutoMod = ensureGuildData(structuredClone(DEFAULT_STORE), 'g-automod-sec').autoMod;
+  baseAutoMod.antiLink = false; // isolate phishing, porn, and image spam rules
+
+  // 1. Phishing & typosquatting
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Free nitro here! https://dlscord-nitro.com/claim',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Check your trade https://steamcommunlty.com/id/test',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Get free nitro https://bit.ly/abc123',
+      mentionCount: 0,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u1',
+      content: 'Here is the file',
+      mentionCount: 0,
+      attachments: [{ name: 'nitro_generator.exe', contentType: 'application/octet-stream' }],
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+
+  // 2. Porn / NSFW links & media (blocked in regular channels, allowed in age-gated NSFW channel)
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'cek https://www.pornhub.com/view_video.php',
+      mentionCount: 0,
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'visit example.xxx',
+      mentionCount: 0,
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'nonton',
+      mentionCount: 0,
+      attachments: [{ name: 'SPOILER_bokep_viral.mp4', contentType: 'video/mp4', spoiler: true }],
+      isNsfwChannel: false,
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiPorn'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u2',
+      content: 'cek https://www.pornhub.com/view_video.php',
+      mentionCount: 0,
+      isNsfwChannel: true,
+      autoMod: baseAutoMod,
+    }),
+    null
+  );
+
+  // 3. Domain allowlist uses strict hostname boundary (notyoutube.com must NOT bypass youtube.com)
+  const listAutoMod = {
+    ...baseAutoMod,
+    antiLink: true,
+    allowedDomains: normalizeDomainList('youtube.com\nhttps://www.tenor.com/'),
+    blockedDomains: normalizeDomainList('scam-custom.xyz'),
+  };
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    }),
+    null
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://notyoutube.com/bad',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    })?.rule,
+    'antiLink'
+  );
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-am',
+      authorId: 'u3',
+      content: 'https://scam-custom.xyz/login',
+      mentionCount: 0,
+      autoMod: listAutoMod,
+    })?.rule,
+    'antiPhishing'
+  );
+
+  // 4. Image spam: 4 attachments at once OR >3 image messages in 10s
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-img',
+      authorId: 'u4',
+      content: '',
+      mentionCount: 0,
+      attachments: [
+        { name: 'a.png', contentType: 'image/png' },
+        { name: 'b.png', contentType: 'image/png' },
+        { name: 'c.png', contentType: 'image/png' },
+        { name: 'd.png', contentType: 'image/png' },
+      ],
+      autoMod: baseAutoMod,
+    })?.rule,
+    'antiImageSpam'
+  );
+
+  const now = Date.now();
+  for (let i = 0; i < 3; i++) {
+    assert.equal(
+      evaluateAutoModMessage({
+        guildId: 'g-img-rate',
+        authorId: 'u5',
+        content: '',
+        mentionCount: 0,
+        attachments: [{ name: `pic-${i}.jpg`, contentType: 'image/jpeg' }],
+        autoMod: baseAutoMod,
+        now: now + i * 1000,
+      }),
+      null
+    );
+  }
+  assert.equal(
+    evaluateAutoModMessage({
+      guildId: 'g-img-rate',
+      authorId: 'u5',
+      content: '',
+      mentionCount: 0,
+      attachments: [{ name: 'pic-4.jpg', contentType: 'image/jpeg' }],
+      autoMod: baseAutoMod,
+      now: now + 3500,
+    })?.rule,
+    'antiImageSpam'
+  );
+
+  // 5. Auto-escalation ladder
+  clearAutoModTransientState();
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'warn'
+  );
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'timeout'
+  );
+  assert.equal(
+    resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true }).punishment,
+    'kick'
+  );
+  const banStep = resolveEscalatedPunishment({ guildId: 'g-esc', userId: 'u6', basePunishment: 'warn', autoEscalate: true });
+  assert.equal(banStep.punishment, 'ban');
+  assert.equal(banStep.deleteMessageSeconds, 86_400);
+
+  // 6. MessageUpdate bypass attempt triggers automatic ban + message delete + defanged log
+  clearAutoModTransientState();
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('g-edit-phish');
+  const gData = ensureGuildData(ctx.getStore(), guild.id);
+  let deleted = false;
+  let banOpts: Record<string, unknown> | undefined;
+  const badMember = {
+    id: 'phisher-1',
+    guild,
+    moderatable: true,
+    kickable: true,
+    bannable: true,
+    permissions: { has: () => false },
+    roles: { cache: { has: () => false } },
+    ban: async (opts: Record<string, unknown>) => {
+      banOpts = opts;
+    },
+  };
+  await handleMessageUpdate(
+    client as never,
+    {
+      guild,
+      channelId: 'ch-gen',
+      channel: {
+        id: 'ch-gen',
+        nsfw: false,
+        send: async () => null,
+      },
+      author: { id: 'phisher-1', tag: 'Phisher#0001', bot: false },
+      member: badMember,
+      content: 'Edited link: https://dlscord-nitro.com/free',
+      attachments: new Map(),
+      embeds: [],
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      delete: async () => {
+        deleted = true;
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(deleted, true);
+  assert.equal(banOpts?.deleteMessageSeconds, 86_400);
+  assert.equal(gData.modCases[0].action, 'automod');
+  assert.match(gData.modCases[0].reason, /dlscord-nitro\[\.\]com/);
+});
+
+test('24/7 music mode registers /247, renders 24/7 controls, and never follows inviter out on voice leave', () => {
+  const names = buildViennaSlashCommands().map((c) => c.name);
+  assert.ok(names.includes('247'), 'Missing /247 slash command');
+
+  assert.deepEqual(parseMusicPrefixCommand('!247 on', '!'), {
+    prefixUsed: '!',
+    trigger: '247',
+    arg: 'on',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('m!24/7', '!'), {
+    prefixUsed: 'm!',
+    trigger: '24/7',
+    arg: '',
+  });
+  assert.deepEqual(parseMusicPrefixCommand('!stay off', '!'), {
+    prefixUsed: '!',
+    trigger: 'stay',
+    arg: 'off',
+  });
+
+  const snap = getMusicSnapshot('non-existent-247-guild');
+  assert.equal(snap.mode247, false);
+  assert.equal(controlMusic('non-existent-247-guild', 'mode247', 'on').ok, false);
+
+  const activeSnap = {
+    ...snap,
+    connected: true,
+    voiceChannelId: 'vc-1',
+    voiceChannelName: 'Lounge 24/7',
+    mode247: true,
+    nowPlaying: {
+      id: 'trk-1',
+      title: 'Chill Song',
+      artist: 'Artist',
+      url: 'https://youtube.com/watch?v=abc',
+      source: 'youtube' as const,
+      durationSec: 210,
+      durationFormatted: '3:30',
+      thumbnailUrl: null,
+      requestedBy: '<@u-1>',
+    },
+  };
+  const embedJson = buildNowPlayingEmbed(activeSnap).toJSON();
+  assert.ok(
+    embedJson.fields?.some((f) => f.name === 'Mode 24/7' && f.value === 'ON'),
+    'Embed should show Mode 24/7 ON field'
+  );
+  const rows = buildMusicControlRows(activeSnap);
+  assert.match(JSON.stringify(rows[1].toJSON()), /music:247/);
+  assert.match(JSON.stringify(rows[1].toJSON()), /24\/7: ON/);
+
+  const vsResult = handleVoiceStateUpdate(
+    'bot-1',
+    { id: 'inviter-1', channelId: 'vc-1', guild: { id: 'non-existent-247-guild' } },
+    { id: 'inviter-1', channelId: null, guild: { id: 'non-existent-247-guild' } }
+  );
+  assert.equal(vsResult, 'no_session');
+  assert.ok(Array.isArray(getAllMusicSnapshots()));
+});
+
+test('autoplay filter rejects unplayable, unavailable, short preview, duplicate, and cached-failed tracks', () => {
+  const validTrack = {
+    title: 'Nadin Amizah - Bertaut',
+    url: 'https://soundcloud.com/nadin-amizah/bertaut',
+    durationSec: 245,
+  };
+  assert.equal(isAutoplayCandidatePlayable(validTrack, new Set(), new Set()), true);
+
+  // Reject unsafe URLs / non-HTTPS
+  assert.equal(
+    isAutoplayCandidatePlayable(
+      { ...validTrack, url: 'http://localhost:3000/stream.mp3' },
+      new Set(),
+      new Set()
+    ),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable(
+      { ...validTrack, url: 'javascript:alert(1)' },
+      new Set(),
+      new Set()
+    ),
+    false
+  );
+
+  // Reject deleted, private, unavailable titles
+  for (const badTitle of [
+    '[Deleted Video]',
+    'Private video',
+    'Video Unavailable in your country',
+    'Track Removed by Copyright',
+  ]) {
+    assert.equal(
+      isAutoplayCandidatePlayable({ ...validTrack, title: badTitle }, new Set(), new Set()),
+      false,
+      `Expected title to be rejected: ${badTitle}`
+    );
+  }
+
+  // Reject short previews / snippets / out-of-range durations
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, title: 'Lagu Baru (1 menit preview)' }, new Set(), new Set()),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, durationSec: 30 }, new Set(), new Set()),
+    false
+  );
+  assert.equal(
+    isAutoplayCandidatePlayable({ ...validTrack, durationSec: 16 * 60 }, new Set(), new Set()),
+    false
+  );
+
+  // Reject history duplicates by title key
+  const historyKeys = new Set(['title::nadin amizah - bertaut']);
+  assert.equal(isAutoplayCandidatePlayable(validTrack, historyKeys, new Set()), false);
+
+  // Reject tracks previously marked unplayable via live cache
+  const brokenTrack = {
+    title: 'Broken Audio Stream Test',
+    url: 'https://soundcloud.com/test/broken-audio-stream',
+    durationSec: 195,
+  };
+  assert.equal(isAutoplayCandidatePlayable(brokenTrack, new Set()), true);
+  markTrackUnplayable(brokenTrack);
+  assert.equal(isAutoplayCandidatePlayable(brokenTrack, new Set()), false);
+});
+
+test('compact Started playing embed matches minimal voice-chat style and handles edge cases', () => {
+  assert.equal(
+    formatStartedPlayingLabel({ title: 'Tak Mampu Mendua', artist: 'Kahitna' }),
+    'Tak Mampu Mendua by Kahitna'
+  );
+  assert.equal(
+    formatStartedPlayingLabel({ title: 'Kahitna - Tak Mampu Mendua', artist: 'Kahitna' }),
+    'Kahitna - Tak Mampu Mendua'
+  );
+  assert.equal(
+    formatStartedPlayingLabel({ title: 'Lagu Santai [Official Audio]', artist: 'SoundCloud' }),
+    'Lagu Santai Official Audio'
+  );
+
+  const spotifyEmbed = buildStartedPlayingEmbed({
+    title: 'Tak Mampu Mendua',
+    artist: 'Kahitna',
+    url: 'https://open.spotify.com/track/12345',
+    source: 'spotify',
+  }).toJSON();
+  assert.equal(spotifyEmbed.color, 0x2b2d31);
+  assert.equal(
+    spotifyEmbed.description,
+    '🟢 Started playing **[Tak Mampu Mendua by Kahitna](https://open.spotify.com/track/12345)**'
+  );
+
+  const scEmbed = buildStartedPlayingEmbed({
+    title: 'Negoro Angin',
+    artist: 'Niken Salindry',
+    url: 'https://soundcloud.com/test/negoro-angin',
+    source: 'soundcloud',
+  }).toJSON();
+  assert.equal(
+    scEmbed.description,
+    '🟠 Started playing **[Negoro Angin by Niken Salindry](https://soundcloud.com/test/negoro-angin)**'
+  );
+
+  const unsafeEmbed = buildStartedPlayingEmbed({
+    title: 'Local Test',
+    artist: 'Tester',
+    url: 'javascript:alert(1)',
+    source: 'other',
+  }).toJSON();
+  assert.equal(unsafeEmbed.description, '🎵 Started playing **Local Test by Tester**');
+});
+
+test('music source logo PNGs render at 128x128 and Started playing embed uses custom application emojis', async (t) => {
+  t.after(() => clearMusicSourceEmojiMap());
+
+  for (const key of ['spotify', 'youtube', 'soundcloud', 'audius', 'direct'] as const) {
+    const png = renderMusicSourceLogoBuffer(key);
+    const img = await loadImage(png);
+    assert.equal(img.width, 128, `${key} width should be 128`);
+    assert.equal(img.height, 128, `${key} height should be 128`);
+  }
+
+  assert.equal(resolveMusicLogoKey('other', 'https://audius.co/artist/song'), 'audius');
+  assert.equal(resolveMusicLogoKey('youtube', 'https://youtube.com/watch?v=abc'), 'youtube');
+  assert.equal(resolveMusicLogoKey('soundcloud', 'https://soundcloud.com/a/b'), 'soundcloud');
+  assert.equal(resolveMusicLogoKey('spotify', 'https://open.spotify.com/track/1'), 'spotify');
+
+  setMusicSourceEmojiMap({
+    spotify: '<:linux_src_spotify:1001>',
+    youtube: '<:linux_src_youtube:1002>',
+    soundcloud: '<:linux_src_soundcloud:1003>',
+    audius: '<:linux_src_audius:1004>',
+    direct: '<:linux_src_direct:1005>',
+  });
+
+  const yt = buildStartedPlayingEmbed({
+    title: 'Terbelah Jadi Dua',
+    artist: 'Gloria Jessica',
+    url: 'https://www.youtube.com/watch?v=xyz',
+    source: 'youtube',
+  }).toJSON();
+  assert.equal(
+    yt.description,
+    '<:linux_src_youtube:1002> Started playing **[Terbelah Jadi Dua by Gloria Jessica](https://www.youtube.com/watch?v=xyz)**'
+  );
+
+  const sc = buildStartedPlayingEmbed({
+    title: 'Samo Samo Rindu',
+    artist: 'Opik Feat Shany',
+    url: 'https://soundcloud.com/opik/samo-samo-rindu',
+    source: 'soundcloud',
+  }).toJSON();
+  assert.equal(
+    sc.description,
+    '<:linux_src_soundcloud:1003> Started playing **[Samo Samo Rindu by Opik Feat Shany](https://soundcloud.com/opik/samo-samo-rindu)**'
+  );
+
+  const audius = buildStartedPlayingEmbed({
+    title: 'Chill Wave',
+    artist: 'Creator',
+    url: 'https://audius.co/creator/chill-wave',
+    source: 'other',
+  }).toJSON();
+  assert.equal(
+    audius.description,
+    '<:linux_src_audius:1004> Started playing **[Chill Wave by Creator](https://audius.co/creator/chill-wave)**'
+  );
+});
+
+test('music prefix commands deduplicate rapid repeats and Started playing targets only one channel', async () => {
+  // 1. Voice channel is preferred and returns ONLY 1 channel even if textChannel is different
+  const voiceCh = { id: 'vc-1', send: async () => undefined };
+  const textCh = { id: 'tc-1', send: async () => undefined };
+  const singleTarget = resolveStartedPlayingChannels({
+    guild: { channels: { cache: new Map([['vc-1', voiceCh]]) } },
+    voiceChannelId: 'vc-1',
+    textChannel: textCh,
+  } as never);
+  assert.equal(singleTarget.length, 1);
+  assert.equal(singleTarget[0].id, 'vc-1');
+
+  // 2. Falls back to textChannel only when voice channel is unavailable / not sendable
+  const fallbackTarget = resolveStartedPlayingChannels({
+    guild: {
+      members: { me: {} },
+      channels: {
+        cache: new Map([
+          [
+            'vc-1',
+            {
+              id: 'vc-1',
+              send: async () => undefined,
+              permissionsFor: () => ({ has: () => false }),
+            },
+          ],
+        ]),
+      },
+    },
+    voiceChannelId: 'vc-1',
+    textChannel: textCh,
+  } as never);
+  assert.equal(fallbackTarget.length, 1);
+  assert.equal(fallbackTarget[0].id, 'tc-1');
+
+  // 3. Rapid duplicate g!skip (even with different message IDs) only replies once
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-dedup-music');
+  const replies: string[] = [];
+  const makeMsg = (id: string) => ({
+    id,
+    content: 'g!skip',
+    author: { id: 'user-dedup-1', tag: 'Tester#0001', bot: false },
+    guild,
+    channelId: 'vc-dedup',
+    channel: { id: 'vc-dedup', nsfw: false, send: async () => null },
+    member: { id: 'user-dedup-1', guild, permissions: { has: () => false }, roles: { cache: { has: () => false } }, voice: { channel: null } },
+    attachments: new Map(),
+    embeds: [],
+    mentions: { users: { size: 0 }, roles: { size: 0 } },
+    reply: async (payload: string | { content?: string }) => {
+      replies.push(typeof payload === 'string' ? payload : String(payload.content ?? ''));
+    },
+  });
+
+  await handleMessageCreate(client as never, makeMsg('m-dedup-1') as never, ctx);
+  await handleMessageCreate(client as never, makeMsg('m-dedup-2') as never, ctx);
+  assert.equal(replies.length, 1);
+});
+
+
+

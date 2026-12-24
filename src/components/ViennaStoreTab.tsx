@@ -1,0 +1,1015 @@
+import { useEffect, useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import { ImagePlus, PackagePlus, Pencil, RotateCcw, Save, Send, Trash2 } from 'lucide-react';
+import type { BotStatusSnapshot, GuildViennaData, ManualProduct } from '../types';
+
+interface ViennaStoreTabProps {
+  status: BotStatusSnapshot;
+  guildData: GuildViennaData | null;
+  onRefresh: () => Promise<void>;
+}
+
+function formatRupiah(amount: number): string {
+  return `Rp ${Math.max(0, Math.round(amount)).toLocaleString('id-ID')}`;
+}
+
+function formatCompactRupiah(amount: number): string {
+  return `Rp${Math.max(0, Math.round(amount)).toLocaleString('id-ID')}`;
+}
+
+export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabProps) {
+  const [form, setForm] = useState({
+    adminRoleId: '',
+    orderChannelId: '',
+    welcomeChannelId: '',
+    inviterChannelId: '',
+    verifyChannelId: '',
+    verifyRoleId: '',
+    resetRoleId: '',
+    ticketPanelChannelId: '',
+    purchaseLogChannelId: '',
+    welcomeBackgroundUrl: '',
+    verifyBannerUrl: '',
+    ticketBannerUrl: '',
+    qrisImageUrl: '',
+    paymentLogImageUrl: '',
+  });
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [productForm, setProductForm] = useState({
+    name: '',
+    code: '',
+    price: '',
+    channelId: '',
+    sellerName: '',
+    sellerQrisUrl: '',
+    imageUrl: '',
+    footer: 'Powered by Guard Sistem Linux Store • Support Server',
+    description: '',
+  });
+  const [productBusy, setProductBusy] = useState(false);
+  const [productFeedback, setProductFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [rowPublishChannels, setRowPublishChannels] = useState<Record<string, string>>({});
+  const [uploadingField, setUploadingField] = useState<string | null>(null);
+  const [previewVersion, setPreviewVersion] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!guildData) return;
+    setForm({
+      adminRoleId: guildData.adminRoleId ?? '',
+      orderChannelId: guildData.orderChannelId ?? '',
+      welcomeChannelId: guildData.welcomeChannelId ?? '',
+      inviterChannelId: guildData.inviterChannelId ?? '',
+      verifyChannelId: guildData.verify.channelId ?? '',
+      verifyRoleId: guildData.verify.verifyRoleId ?? '',
+      resetRoleId: guildData.verify.resetRoleId ?? '',
+      ticketPanelChannelId: guildData.ticket.panelChannelId ?? '',
+      purchaseLogChannelId: guildData.ticket.purchaseLogChannelId ?? '',
+      welcomeBackgroundUrl: guildData.welcomeBackgroundUrl ?? '',
+      verifyBannerUrl: guildData.verifyBannerUrl ?? '',
+      ticketBannerUrl: guildData.ticketBannerUrl ?? '',
+      qrisImageUrl: guildData.qrisImageUrl ?? '',
+      paymentLogImageUrl: guildData.paymentLogImageUrl ?? '',
+    });
+    setProductForm((prev) => ({
+      ...prev,
+      channelId: prev.channelId || guildData.orderChannelId || '',
+    }));
+  }, [guildData]);
+
+  const primaryGuild =
+    status.guilds.find((g) => g.id === status.primaryGuildId) ?? status.guilds[0] ?? null;
+  const textChannels = primaryGuild?.channels.filter((c) => c.type === 'text') ?? [];
+  const roles = primaryGuild?.roles ?? [];
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    setSaving(true);
+    try {
+      const res = await fetch('/api/bot/vienna-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan konfigurasi.' });
+        return;
+      }
+      setFeedback({ type: 'ok', text: 'Konfigurasi channel, role, dan aset gambar Vienna disimpan.' });
+      setPreviewVersion(Date.now());
+      await onRefresh();
+    } catch {
+      setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleAssetFileChange(
+    field:
+      | 'welcomeBackgroundUrl'
+      | 'verifyBannerUrl'
+      | 'ticketBannerUrl'
+      | 'qrisImageUrl'
+      | 'paymentLogImageUrl'
+      | 'productImageUrl'
+      | 'sellerQrisUrl',
+    e: ChangeEvent<HTMLInputElement>
+  ) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const isProductField = field === 'productImageUrl' || field === 'sellerQrisUrl';
+
+    if (file.size > 6 * 1024 * 1024) {
+      const msg = 'Ukuran file gambar maksimal 6 MB.';
+      if (isProductField) {
+        setProductFeedback({ type: 'err', text: msg });
+      } else {
+        setFeedback({ type: 'err', text: msg });
+      }
+      return;
+    }
+
+    setUploadingField(field);
+    if (isProductField) setProductFeedback(null);
+    else setFeedback(null);
+
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await fetch('/api/bot/upload-asset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ field, fileName: file.name, dataUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const errText = data.error ?? 'Gagal mengunggah gambar.';
+        if (isProductField) {
+          setProductFeedback({ type: 'err', text: errText });
+        } else {
+          setFeedback({ type: 'err', text: errText });
+        }
+        return;
+      }
+
+      if (field === 'productImageUrl') {
+        setProductForm((prev) => ({ ...prev, imageUrl: data.url }));
+        setProductFeedback({ type: 'ok', text: `Gambar produk berhasil diunggah (${file.name}).` });
+      } else if (field === 'sellerQrisUrl') {
+        setProductForm((prev) => ({ ...prev, sellerQrisUrl: data.url }));
+        setProductFeedback({ type: 'ok', text: `QRIS penanggung jawab berhasil diunggah (${file.name}). Jangan lupa klik Simpan/Perbarui.` });
+      } else {
+        setForm((prev) => ({ ...prev, [field]: data.url }));
+        setFeedback({ type: 'ok', text: `Gambar berhasil diunggah & aktif permanen (${file.name}).` });
+        if (field === 'welcomeBackgroundUrl') {
+          setPreviewVersion(Date.now());
+        }
+      }
+      await onRefresh();
+    } catch {
+      const errText = 'Gagal mengunggah gambar ke server.';
+      if (isProductField) {
+        setProductFeedback({ type: 'err', text: errText });
+      } else {
+        setFeedback({ type: 'err', text: errText });
+      }
+    } finally {
+      setUploadingField(null);
+    }
+  }
+
+  async function handleResetWelcomeBackground() {
+    setFeedback(null);
+    setSaving(true);
+    try {
+      const res = await fetch('/api/bot/vienna-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...form, welcomeBackgroundUrl: '' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error ?? 'Gagal mereset latar welcome.' });
+        return;
+      }
+      setForm((prev) => ({ ...prev, welcomeBackgroundUrl: '' }));
+      setPreviewVersion(Date.now());
+      setFeedback({ type: 'ok', text: 'Latar welcome direset ke taman bunga bawaan bot.' });
+      await onRefresh();
+    } catch {
+      setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function renderChannelField(label: string, key: keyof typeof form) {
+    return (
+      <div>
+        <label className="block text-xs font-medium text-slate-300">{label}</label>
+        {textChannels.length > 0 ? (
+          <select
+            value={form[key]}
+            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">Belum dipilih</option>
+            {textChannels.map((ch) => (
+              <option key={ch.id} value={ch.id}>
+                #{ch.name}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            type="text"
+            value={form[key]}
+            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            placeholder="Discord Channel ID (18–19 digit)"
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+          />
+        )}
+      </div>
+    );
+  }
+
+  function renderRoleField(label: string, key: keyof typeof form) {
+    return (
+      <div>
+        <label className="block text-xs font-medium text-slate-300">{label}</label>
+        {roles.length > 0 ? (
+          <select
+            value={form[key]}
+            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">Belum dipilih</option>
+            {roles.map((r) => (
+              <option key={r.id} value={r.id}>
+                @{r.name}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            type="text"
+            value={form[key]}
+            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            placeholder="Discord Role ID (18–19 digit)"
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+          />
+        )}
+      </div>
+    );
+  }
+
+  const invoices = guildData?.invoices ?? [];
+  const activeTickets = guildData?.activeTickets ?? [];
+  const products = guildData?.products ?? [];
+
+  function resetProductForm() {
+    setEditingProductId(null);
+    setProductForm({
+      name: '',
+      code: '',
+      price: '',
+      channelId: guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
+      sellerName: '',
+      sellerQrisUrl: '',
+      imageUrl: '',
+      footer: 'Powered by Guard Sistem Linux Store • Support Server',
+      description: '',
+    });
+  }
+
+  function startEditProduct(p: ManualProduct) {
+    setEditingProductId(p.id);
+    setProductFeedback(null);
+    setProductForm({
+      name: p.name,
+      code: p.code,
+      price: String(p.price),
+      channelId: p.channelId || guildData?.orderChannelId || '',
+      sellerName: p.sellerName ?? '',
+      sellerQrisUrl: p.sellerQrisUrl ?? '',
+      imageUrl: p.imageUrl ?? '',
+      footer: p.footer || 'Powered by Guard Sistem Linux Store • Support Server',
+      description: p.description,
+    });
+  }
+
+  async function saveProduct(publishNow: boolean) {
+    setProductFeedback(null);
+    setProductBusy(true);
+    try {
+      const endpoint = editingProductId ? `/api/bot/products/${editingProductId}` : '/api/bot/products';
+      const method = editingProductId ? 'PUT' : 'POST';
+      const res = await fetch(endpoint, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...productForm,
+          price: Number(productForm.price.replace(/[^\d]/g, '') || 0),
+          publishNow: !editingProductId && publishNow,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProductFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan produk.' });
+        return;
+      }
+
+      if (editingProductId && publishNow && data.product?.id) {
+        const pubRes = await fetch(`/api/bot/products/${data.product.id}/publish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channelId: productForm.channelId }),
+        });
+        const pubData = await pubRes.json();
+        if (!pubRes.ok) {
+          setProductFeedback({
+            type: 'err',
+            text: `Produk diperbarui, tetapi gagal dikirim: ${pubData.error ?? 'Error tidak diketahui'}`,
+          });
+          await onRefresh();
+          return;
+        }
+        setProductFeedback({ type: 'ok', text: 'Produk diperbarui dan kartu berhasil dikirim ke channel Discord!' });
+      } else if (data.publishError) {
+        setProductFeedback({ type: 'err', text: `Produk tersimpan, tetapi belum terkirim: ${data.publishError}` });
+      } else if (data.published) {
+        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan dan dikirim ke Discord!` });
+      } else {
+        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan.` });
+      }
+      resetProductForm();
+      await onRefresh();
+    } catch {
+      setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setProductBusy(false);
+    }
+  }
+
+  async function publishExistingProduct(product: ManualProduct) {
+    const channelId = rowPublishChannels[product.id] ?? product.channelId;
+    setProductFeedback(null);
+    setProductBusy(true);
+    try {
+      const res = await fetch(`/api/bot/products/${product.id}/publish`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channelId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProductFeedback({ type: 'err', text: data.error ?? 'Gagal mengirim produk ke Discord.' });
+        return;
+      }
+      setProductFeedback({ type: 'ok', text: `Kartu "${product.name}" berhasil dikirim ke channel pilihan.` });
+      await onRefresh();
+    } catch {
+      setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setProductBusy(false);
+    }
+  }
+
+  async function deleteProduct(product: ManualProduct) {
+    setProductFeedback(null);
+    setProductBusy(true);
+    try {
+      const res = await fetch(`/api/bot/products/${product.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) {
+        setProductFeedback({ type: 'err', text: data.error ?? 'Gagal menghapus produk.' });
+        return;
+      }
+      if (editingProductId === product.id) resetProductForm();
+      setProductFeedback({ type: 'ok', text: `Produk "${product.name}" dihapus.` });
+      await onRefresh();
+    } catch {
+      setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setProductBusy(false);
+    }
+  }
+
+  const previewPriceNum = Number(productForm.price.replace(/[^\d]/g, '') || 0);
+  const previewBullets = (productForm.description || 'Semua fitur Advanced\nSetup ticket system dasar\nEmbed rules & informasi')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^(\*|-|•)\s*/, '').trim())
+    .filter(Boolean);
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-7">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold text-slate-100">
+              Pemetaan Channel, Role &amp; Aset Vienna
+            </h2>
+            {guildData && (
+              <span className="font-mono text-xs text-slate-400">
+                Guild {guildData.guildId} · App {guildData.applicationId}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-slate-400">
+            ID server, channel, role, dan tautan banner dari konfigurasi `.env` Anda sudah dimuat otomatis di sini.
+          </p>
+
+          <form onSubmit={handleSave} className="mt-5 space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {renderRoleField('Admin Role Bot', 'adminRoleId')}
+              {renderRoleField('Verify & Member Role', 'verifyRoleId')}
+              {renderRoleField('Reset Verify Role', 'resetRoleId')}
+              {renderChannelField('Channel Verify Panel', 'verifyChannelId')}
+              {renderChannelField('Channel Ticket Panel', 'ticketPanelChannelId')}
+              {renderChannelField('Channel Tombol ORDER', 'orderChannelId')}
+              {renderChannelField('Channel Purchase Log', 'purchaseLogChannelId')}
+              {renderChannelField('Channel Welcome Banner', 'welcomeChannelId')}
+              {renderChannelField('Channel Inviter Log', 'inviterChannelId')}
+            </div>
+
+            <div className="border-t border-slate-800 pt-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-300">
+                  Gambar Banner &amp; QRIS (Upload Langsung atau Link HTTPS / Google Drive Publik)
+                </h3>
+                <span className="text-[11px] text-slate-500">PNG · JPG · WEBP · GIF (maks 6 MB)</span>
+              </div>
+              {(
+                [
+                  ['Welcome Background URL', 'welcomeBackgroundUrl'],
+                  ['Verify Banner URL', 'verifyBannerUrl'],
+                  ['Ticket Banner URL', 'ticketBannerUrl'],
+                  ['QRIS Image URL', 'qrisImageUrl'],
+                  ['Payment Log Banner URL', 'paymentLogImageUrl'],
+                ] as const
+              ).map(([label, key]) => (
+                <div key={key}>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-400">{label}</label>
+                    <div className="flex items-center gap-2">
+                      {key === 'welcomeBackgroundUrl' && form.welcomeBackgroundUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResetWelcomeBackground()}
+                          disabled={saving}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Latar Bawaan
+                        </button>
+                      )}
+                      <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-indigo-500 hover:text-white">
+                        <ImagePlus className="h-3 w-3" />
+                        {uploadingField === key ? 'Mengunggah...' : 'Upload Gambar'}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          disabled={uploadingField !== null}
+                          onChange={(e) => void handleAssetFileChange(key, e)}
+                        />
+                      </label>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={form[key]}
+                    onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+                    placeholder="Upload gambar atau tempel URL HTTPS / Google Drive publik..."
+                    className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              ))}
+
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-300">Pratinjau Live Welcome Banner</span>
+                  <span className="font-mono text-[11px] text-slate-500">735 × 250 px</span>
+                </div>
+                <img
+                  src={`/api/bot/welcome-preview?v=${previewVersion}`}
+                  alt="Pratinjau Welcome Banner"
+                  className="w-full rounded-md border border-slate-800 object-cover"
+                />
+              </div>
+            </div>
+
+            {feedback && (
+              <p
+                className={`text-xs font-medium ${
+                  feedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {feedback.text}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
+            >
+              <Save className="h-4 w-4" />
+              {saving ? 'Menyimpan...' : 'Simpan Pemetaan'}
+            </button>
+          </form>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-100">Tiket Aktif</h2>
+            <span className="font-mono text-xs tabular-nums text-slate-400">
+              {activeTickets.length} terbuka
+            </span>
+          </div>
+          <p className="mt-1 text-sm text-slate-400">
+            Member dengan Member role dibatasi maksimal 1 tiket aktif lintas kategori Buy, Report, dan Ask.
+          </p>
+
+          {activeTickets.length === 0 ? (
+            <div className="mt-6 rounded-lg border border-slate-800 bg-slate-950 p-6 text-center text-sm text-slate-400">
+              Belum ada tiket terbuka saat ini.
+            </div>
+          ) : (
+            <ul className="mt-4 divide-y divide-slate-800">
+              {activeTickets.map((t) => (
+                <li key={t.code} className="flex items-center justify-between py-3 text-sm">
+                  <div>
+                    <p className="font-medium text-slate-200">
+                      #{t.code} · {t.type.toUpperCase()}
+                    </p>
+                    <p className="text-xs text-slate-400">Pembuat: {t.username}</p>
+                  </div>
+                  <span className="font-mono text-xs text-slate-400">
+                    {new Date(t.createdAt).toLocaleDateString('id-ID')}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-800 pb-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">
+              Tambah &amp; Terbitkan Produk Manual
+            </h2>
+            <p className="mt-1 text-sm text-slate-400">
+              Buat katalog produk manual lengkap dengan kode produk, pilih channel Discord tempat kartu dikeluarkan, lalu tombol Buy akan otomatis membuat format pembelian, invoice QRIS, dan mengirim QRIS saat diminta.
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-slate-400">
+            {products.length} produk
+          </span>
+        </div>
+
+        <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
+          <div className="space-y-4 lg:col-span-7">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Nama Produk</label>
+                <input
+                  type="text"
+                  value={productForm.name}
+                  onChange={(e) => setProductForm({ ...productForm, name: e.target.value })}
+                  placeholder="Contoh: Completed Pack"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Kode Produk (Opsional)</label>
+                <input
+                  type="text"
+                  value={productForm.code}
+                  onChange={(e) => setProductForm({ ...productForm, code: e.target.value.toUpperCase() })}
+                  placeholder="Contoh: COMP-01 (otomatis jika kosong)"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs uppercase text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Harga (Rp)</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={productForm.price}
+                  onChange={(e) => setProductForm({ ...productForm, price: e.target.value.replace(/[^\d]/g, '') })}
+                  placeholder="Contoh: 15000"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Channel Discord Tujuan</label>
+                {textChannels.length > 0 ? (
+                  <select
+                    value={productForm.channelId}
+                    onChange={(e) => setProductForm({ ...productForm, channelId: e.target.value })}
+                    className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Pilih channel untuk kartu produk...</option>
+                    {textChannels.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        #{ch.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={productForm.channelId}
+                    onChange={(e) => setProductForm({ ...productForm, channelId: e.target.value })}
+                    placeholder="Discord Channel ID (18–19 digit)"
+                    className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                )}
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  Penanggung Jawab / Penjual Produk (Username / Nama Penjual)
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={productForm.sellerName}
+                  onChange={(e) => setProductForm({ ...productForm, sellerName: e.target.value })}
+                  placeholder="Contoh: @username_penjual, nama tampilan, atau Discord User ID"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Saat pembeli membuka tiket produk ini, hanya pembeli dan penanggung jawab tersebut yang bisa membalas di tiket.
+                </p>
+              </div>
+              <div className="sm:col-span-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-200">
+                    QRIS Penanggung Jawab (Khusus Pembayaran Produk Ini)
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {productForm.sellerQrisUrl.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setProductForm((prev) => ({ ...prev, sellerQrisUrl: '' }))}
+                        className="text-[11px] font-medium text-rose-400 hover:text-rose-300"
+                      >
+                        Hapus QRIS
+                      </button>
+                    )}
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-indigo-600/90 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-indigo-500">
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      {uploadingField === 'sellerQrisUrl' ? 'Mengunggah...' : 'Upload QRIS'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="hidden"
+                        disabled={uploadingField !== null}
+                        onChange={(e) => void handleAssetFileChange('sellerQrisUrl', e)}
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center gap-3">
+                  {productForm.sellerQrisUrl.trim() && (
+                    <img
+                      src={productForm.sellerQrisUrl.trim()}
+                      alt="Preview QRIS penanggung jawab"
+                      className="h-14 w-14 shrink-0 rounded-md border border-slate-700 bg-white object-contain p-0.5"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    value={productForm.sellerQrisUrl}
+                    onChange={(e) => setProductForm({ ...productForm, sellerQrisUrl: e.target.value })}
+                    placeholder="Upload gambar QRIS penjual atau tempel link HTTPS / Google Drive publik"
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-500">
+                  Saat pembeli menekan <span className="font-medium text-slate-300">Kirim QRIS</span> atau mengetik <span className="font-medium text-slate-300">qris</span> di tiket produk ini, bot mengirim QRIS milik penanggung jawab ini — bukan QRIS umum server Discord.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-300">Banner Gambar (Opsional)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200">
+                    <ImagePlus className="h-3 w-3" />
+                    {uploadingField === 'productImageUrl' ? 'Mengunggah...' : 'Upload'}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      disabled={uploadingField !== null}
+                      onChange={(e) => void handleAssetFileChange('productImageUrl', e)}
+                    />
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={productForm.imageUrl}
+                  onChange={(e) => setProductForm({ ...productForm, imageUrl: e.target.value })}
+                  placeholder="Upload gambar atau https://... / Pinterest"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Footer Kartu</label>
+                <input
+                  type="text"
+                  value={productForm.footer}
+                  onChange={(e) => setProductForm({ ...productForm, footer: e.target.value })}
+                  placeholder="Powered by Guard Sistem Linux Store • Support Server"
+                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300">
+                Daftar Fitur / Deskripsi Produk (satu poin per baris)
+              </label>
+              <textarea
+                rows={4}
+                value={productForm.description}
+                onChange={(e) => setProductForm({ ...productForm, description: e.target.value })}
+                placeholder={'Semua fitur Advanced\nSetup ticket system dasar\nEmbed rules & informasi\nCustom role dan permission'}
+                className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+
+            {productFeedback && (
+              <p className={`text-xs font-medium ${productFeedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {productFeedback.text}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={productBusy}
+                onClick={() => void saveProduct(true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                {editingProductId ? 'Perbarui & Kirim ke Channel' : 'Simpan & Kirim ke Channel'}
+              </button>
+              <button
+                type="button"
+                disabled={productBusy}
+                onClick={() => void saveProduct(false)}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-sm font-medium text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-900 disabled:opacity-50"
+              >
+                <PackagePlus className="h-4 w-4" />
+                {editingProductId ? 'Simpan Perubahan' : 'Simpan ke Katalog'}
+              </button>
+              {editingProductId && (
+                <button
+                  type="button"
+                  onClick={resetProductForm}
+                  className="text-xs font-medium text-slate-400 underline-offset-4 hover:text-slate-200 hover:underline"
+                >
+                  Batal edit
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5">
+            <p className="mb-2 text-xs font-medium text-slate-400">Pratinjau Kartu Discord</p>
+            <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#2b2d31] p-4 text-slate-100 shadow-sm">
+              {productForm.imageUrl.trim() ? (
+                <img
+                  src={productForm.imageUrl.trim()}
+                  alt="Preview banner produk"
+                  className="mb-3 h-28 w-full rounded-lg object-cover"
+                />
+              ) : (
+                <div className="mb-3 h-20 w-full rounded-lg bg-gradient-to-r from-rose-950 via-red-900/70 to-slate-900" />
+              )}
+              <h3 className="text-lg font-bold tracking-tight text-white">
+                {productForm.name.trim() || 'Completed Pack'}
+              </h3>
+              <p className="mt-1 font-mono text-xs text-slate-300">
+                <span className="rounded bg-slate-900/90 px-1.5 py-0.5 text-slate-200">
+                  {formatCompactRupiah(previewPriceNum || 15000)}
+                </span>
+                <span className="mx-2 text-slate-500">·</span>
+                <span className="text-indigo-300">
+                  Kode {productForm.code.trim() || 'PRD-XXXX'}
+                </span>
+              </p>
+              {productForm.sellerName.trim() && (
+                <p className="mt-1 text-xs text-slate-300">
+                  Penanggung Jawab:{' '}
+                  <span className="font-semibold text-indigo-300">{productForm.sellerName.trim()}</span>
+                </p>
+              )}
+              <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-200">
+                {previewBullets.map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+              <div className="mt-4 border-t border-slate-700/70 pt-3">
+                <span className="inline-flex items-center gap-1.5 rounded bg-[#4e5058] px-3.5 py-1.5 text-xs font-semibold text-white">
+                  🛒 Buy
+                </span>
+              </div>
+              <div className="mt-3 border-t border-slate-700/70 pt-2 text-[11px] text-slate-400">
+                {productForm.footer.trim() || 'Powered by Guard Sistem Linux Store • Support Server'}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {products.length > 0 && (
+          <div className="mt-6 overflow-x-auto border-t border-slate-800 pt-5">
+            <h3 className="mb-3 text-sm font-semibold text-slate-200">Daftar Produk Tersimpan</h3>
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-800 text-xs text-slate-400">
+                  <th className="py-2.5 pr-4 font-medium">Kode</th>
+                  <th className="py-2.5 pr-4 font-medium">Nama Produk</th>
+                  <th className="py-2.5 pr-4 font-medium">Penjual / PJ</th>
+                  <th className="py-2.5 pr-4 font-medium">Harga</th>
+                  <th className="py-2.5 pr-4 font-medium">Channel Tujuan</th>
+                  <th className="py-2.5 text-right font-medium">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {products.map((prod) => {
+                  const selectedCh = rowPublishChannels[prod.id] ?? prod.channelId;
+                  return (
+                    <tr key={prod.id} className="hover:bg-slate-800/25">
+                      <td className="py-3 pr-4 font-mono text-xs font-semibold text-indigo-300">
+                        {prod.code}
+                      </td>
+                      <td className="py-3 pr-4 font-medium text-slate-100">{prod.name}</td>
+                      <td className="py-3 pr-4 text-xs">
+                        <div className="flex flex-col gap-0.5">
+                          {prod.sellerName ? (
+                            <>
+                              <span className="font-medium text-slate-200">{prod.sellerName}</span>
+                              <span className={prod.sellerUserId ? 'text-[10px] text-emerald-400' : 'text-[10px] text-amber-400'}>
+                                {prod.sellerUserId ? 'Terhubung' : 'Belum cocok member'}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-slate-500">Semua admin</span>
+                          )}
+                          <span className={prod.sellerQrisUrl ? 'text-[10px] text-indigo-300' : 'text-[10px] text-amber-400'}>
+                            {prod.sellerQrisUrl ? 'QRIS PJ terpasang' : 'Belum ada QRIS PJ'}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4 font-mono tabular-nums text-slate-200">
+                        {formatRupiah(prod.price)}
+                      </td>
+                      <td className="py-3 pr-4">
+                        {textChannels.length > 0 ? (
+                          <select
+                            value={selectedCh}
+                            onChange={(e) =>
+                              setRowPublishChannels((prev) => ({ ...prev, [prod.id]: e.target.value }))
+                            }
+                            className="rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+                          >
+                            <option value="">Pilih channel...</option>
+                            {textChannels.map((ch) => (
+                              <option key={ch.id} value={ch.id}>
+                                #{ch.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="font-mono text-xs text-slate-400">
+                            {prod.channelId || '-'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={productBusy || !selectedCh}
+                            onClick={() => void publishExistingProduct(prod)}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-600/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            Kirim
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEditProduct(prod)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={productBusy}
+                            onClick={() => void deleteProduct(prod)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-900/60 bg-rose-950/40 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/50 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Hapus
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-xl border border-slate-800 bg-slate-900/60">
+        <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">
+              Riwayat Invoice QRIS Manual
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Masuk otomatis saat tombol Buy ditekan atau dibuat lewat `/qrist`, lalu disetujui admin lewat `/acc payment`.
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-slate-400">
+            {invoices.length} invoice
+          </span>
+        </div>
+
+        {invoices.length === 0 ? (
+          <div className="px-6 py-10 text-center text-sm text-slate-400">
+            Belum ada invoice QRIS yang dibuat. Jalankan `/qrist` di channel tiket Discord untuk membuat invoice pertama.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-800 text-xs text-slate-400">
+                  <th className="px-6 py-3 font-medium">Kode</th>
+                  <th className="px-6 py-3 font-medium">Produk</th>
+                  <th className="px-6 py-3 font-medium">Penjual / PJ</th>
+                  <th className="px-6 py-3 font-medium">Nominal</th>
+                  <th className="px-6 py-3 font-medium">Status</th>
+                  <th className="px-6 py-3 font-medium">Waktu</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {invoices.slice(0, 20).map((inv) => (
+                  <tr key={inv.id} className="hover:bg-slate-800/30">
+                    <td className="px-6 py-3 font-mono text-xs text-indigo-300">
+                      #{inv.ticketCode}
+                    </td>
+                    <td className="px-6 py-3 font-medium text-slate-200">{inv.product}</td>
+                    <td className="px-6 py-3 text-xs text-slate-300">
+                      {inv.sellerName || '-'}
+                    </td>
+                    <td className="px-6 py-3 font-mono tabular-nums text-slate-200">
+                      {formatRupiah(inv.amount)}
+                    </td>
+                    <td className="px-6 py-3 text-xs font-medium">
+                      {inv.status === 'paid' ? (
+                        <span className="text-emerald-400">Lunas</span>
+                      ) : inv.status === 'pending' ? (
+                        <span className="text-amber-400">Menunggu ACC</span>
+                      ) : inv.status === 'denied' ? (
+                        <span className="text-rose-400">Ditolak</span>
+                      ) : (
+                        <span className="text-slate-400">Belum Dibayar</span>
+                      )}
+                    </td>
+                    <td className="px-6 py-3 font-mono text-xs tabular-nums text-slate-400">
+                      {new Date(inv.updatedAt).toLocaleString('id-ID')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
