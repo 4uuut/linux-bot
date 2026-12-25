@@ -298,6 +298,23 @@ export async function refreshDiscordCdnUrl(rawUrl: string): Promise<string | nul
   }
 }
 
+export function clearCachedImagePrefix(cachePrefix: string): void {
+  const cacheDir = getImageCacheDir();
+  if (!fs.existsSync(cacheDir)) return;
+  const safePrefix = cachePrefix.replace(/[^a-z0-9_-]/gi, '_');
+  try {
+    const files = fs.readdirSync(cacheDir).filter((f) => f.startsWith(`${safePrefix}-`));
+    for (const file of files) {
+      const filePath = path.resolve(cacheDir, file);
+      if (filePath.startsWith(cacheDir + path.sep)) {
+        fs.rmSync(filePath, { force: true });
+      }
+    }
+  } catch {
+    // Ignore cache cleanup errors
+  }
+}
+
 export async function fetchCachedImageAttachment(
   rawUrl: string,
   cachePrefix: string,
@@ -370,20 +387,23 @@ export async function fetchCachedImageAttachment(
       if (options?.strictSizeError && err instanceof Error && err.message.includes('8 MB')) {
         throw err;
       }
-      // Fallback to cached file if source expired
+      // Fallback only to exact URL hash cache if source expired
     }
   }
 
   try {
     const files = fs.readdirSync(cacheDir).filter((f) => f.startsWith(`${safePrefix}-`));
     if (files.length > 0) {
-      const exact = targetHash ? files.find((f) => f.startsWith(`${safePrefix}-${targetHash}.`)) : undefined;
-      const latest = exact ?? files[files.length - 1];
-      const filePath = path.resolve(cacheDir, latest);
-      if (filePath.startsWith(cacheDir + path.sep)) {
-        const ext = path.extname(latest).replace('.', '') || 'png';
-        const buf = fs.readFileSync(filePath);
-        return new AttachmentBuilder(buf, { name: `${fallbackBaseName}.${ext}` });
+      const chosen = targetHash
+        ? files.find((f) => f.startsWith(`${safePrefix}-${targetHash}.`))
+        : files[files.length - 1];
+      if (chosen) {
+        const filePath = path.resolve(cacheDir, chosen);
+        if (filePath.startsWith(cacheDir + path.sep)) {
+          const ext = path.extname(chosen).replace('.', '') || 'png';
+          const buf = fs.readFileSync(filePath);
+          return new AttachmentBuilder(buf, { name: `${fallbackBaseName}.${ext}` });
+        }
       }
     }
   } catch {

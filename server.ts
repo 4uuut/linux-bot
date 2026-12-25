@@ -27,15 +27,19 @@ import {
 } from './bot/guildScanner.ts';
 import {
   buildTicketPanelPayload,
+  cleanupDuplicateOrphanTicketChannel,
+  getExpectedTicketCategoryId,
   handleGuildMemberAdd,
   handleGuildMemberRemove,
   handleInteractionCreate,
   handleMessageCreate,
   handleMessageUpdate,
+  parseTicketChannelName,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
   resolveSellerMember,
   sanitizeSellerName,
+  syncActiveTicketsWithDiscord,
   syncGuildInviteCache,
 } from './bot/handlers.ts';
 import {
@@ -75,6 +79,7 @@ import {
   verifyBridgeSecret,
 } from './bot/bridge.ts';
 import {
+  clearCachedImagePrefix,
   fetchCachedImageAttachment,
   isLocalUploadedAssetPath,
   isSafeHttpsUrl,
@@ -497,12 +502,38 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     if (client !== nextClient) return;
     if ('guild' in channel && channel.guild) {
       scheduleGuildStructureScan(channel.guild, 'structure_change');
+      const guildRef = channel.guild;
+      const chRef = channel as unknown as {
+        id: string;
+        name: string;
+        type?: number;
+        parentId?: string | null;
+        createdTimestamp?: number;
+        delete?: (reason?: string) => Promise<unknown>;
+      };
+      if (chRef.type === ChannelType.GuildText && chRef.name && parseTicketChannelName(chRef.name)) {
+        setTimeout(() => {
+          if (client !== nextClient) return;
+          const gData = ensureGuildData(store, guildRef.id);
+          void cleanupDuplicateOrphanTicketChannel(guildRef, gData, chRef, runtimeCtx)
+            .then(() => {
+              if (syncActiveTicketsWithDiscord(guildRef, gData)) {
+                saveStore(store);
+              }
+            })
+            .catch(() => undefined);
+        }, 350).unref?.();
+      }
     }
   });
   nextClient.on(Events.ChannelDelete, (channel) => {
     if (client !== nextClient) return;
     if ('guild' in channel && channel.guild) {
       scheduleGuildStructureScan(channel.guild, 'structure_change');
+      const gData = ensureGuildData(store, channel.guild.id);
+      if (syncActiveTicketsWithDiscord(channel.guild, gData)) {
+        saveStore(store);
+      }
     }
   });
   nextClient.on(Events.ChannelUpdate, (_oldCh, newCh) => {
@@ -694,6 +725,23 @@ function resolveStoreGuildId(raw?: unknown): string | null {
   return getPrimaryGuildId();
 }
 
+function resolveProductGuildId(rawGuildId?: unknown, rawChannelId?: unknown): string | null {
+  const requested = typeof rawGuildId === 'string' ? rawGuildId.trim() : '';
+  if (
+    requested &&
+    isValidSnowflakeId(requested) &&
+    (client?.guilds.cache.has(requested) || Object.prototype.hasOwnProperty.call(store.guilds, requested))
+  ) {
+    return requested;
+  }
+  const chId = typeof rawChannelId === 'string' ? rawChannelId.trim() : '';
+  if (chId && isValidSnowflakeId(chId) && client?.isReady()) {
+    const ownerGuild = client.guilds.cache.find((g) => g.channels.cache.has(chId));
+    if (ownerGuild) return ownerGuild.id;
+  }
+  return getPrimaryGuildId();
+}
+
 // Scoped CORS for Vercel <-> AI Studio two-way bridge
 app.use(['/api/bridge', '/api/bot'], (req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
@@ -783,12 +831,16 @@ app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request
     clearWelcomeBgCache();
   } else if (field === 'verifyBannerUrl') {
     gData.verifyBannerUrl = publicPath;
+    clearCachedImagePrefix(`verify-${guildId}`);
   } else if (field === 'ticketBannerUrl') {
     gData.ticketBannerUrl = publicPath;
+    clearCachedImagePrefix(`ticket-${guildId}`);
   } else if (field === 'qrisImageUrl') {
     gData.qrisImageUrl = publicPath;
+    clearCachedImagePrefix(`qris-${guildId}`);
   } else if (field === 'paymentLogImageUrl') {
     gData.paymentLogImageUrl = publicPath;
+    clearCachedImagePrefix(`paylog-${guildId}`);
   }
 
   saveStore(store);
@@ -879,6 +931,12 @@ app.get('/api/bot/status', (req: Request, res: Response) => {
   const guildData: GuildViennaData | null = targetGuildId
     ? ensureGuildData(store, targetGuildId)
     : null;
+  if (guildData && client?.isReady()) {
+    const liveGuild = client.guilds.cache.get(guildData.guildId);
+    if (liveGuild && syncActiveTicketsWithDiscord(liveGuild, guildData)) {
+      saveStore(store);
+    }
+  }
 
   res.json({
     status: buildStatusSnapshot(),
@@ -1073,6 +1131,12 @@ app.get('/api/bot/guild-config', (req: Request, res: Response) => {
     return;
   }
   const gData = ensureGuildData(store, guildId);
+  if (client?.isReady()) {
+    const liveGuild = client.guilds.cache.get(guildId);
+    if (liveGuild && syncActiveTicketsWithDiscord(liveGuild, gData)) {
+      saveStore(store);
+    }
+  }
   res.json({ guildId, guildData: gData });
 });
 
@@ -1090,6 +1154,9 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
     resetRoleId: string;
     ticketPanelChannelId: string;
     purchaseLogChannelId: string;
+    purchaseCategoryId: string;
+    reportCategoryId: string;
+    questionCategoryId: string;
     welcomeBackgroundUrl: string;
     verifyBannerUrl: string;
     ticketBannerUrl: string;
@@ -1116,6 +1183,9 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
     ['resetRoleId', body.resetRoleId, (v) => { gData.verify.resetRoleId = v; }],
     ['ticketPanelChannelId', body.ticketPanelChannelId, (v) => { gData.ticket.panelChannelId = v; }],
     ['purchaseLogChannelId', body.purchaseLogChannelId, (v) => { gData.ticket.purchaseLogChannelId = v; }],
+    ['purchaseCategoryId', body.purchaseCategoryId, (v) => { gData.ticket.purchaseCategoryId = v; }],
+    ['reportCategoryId', body.reportCategoryId, (v) => { gData.ticket.reportCategoryId = v; }],
+    ['questionCategoryId', body.questionCategoryId, (v) => { gData.ticket.questionCategoryId = v; }],
   ];
 
   for (const [name, rawVal, apply] of fields) {
@@ -1129,6 +1199,10 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
   }
 
   const prevWelcomeBg = gData.welcomeBackgroundUrl;
+  const prevVerifyBanner = gData.verifyBannerUrl;
+  const prevTicketBanner = gData.ticketBannerUrl;
+  const prevQrisImage = gData.qrisImageUrl;
+  const prevPaymentLogImage = gData.paymentLogImageUrl;
   const urlFields: Array<[string, string | undefined, (v: string) => void]> = [
     ['welcomeBackgroundUrl', body.welcomeBackgroundUrl, (v) => { gData.welcomeBackgroundUrl = v; }],
     ['verifyBannerUrl', body.verifyBannerUrl, (v) => { gData.verifyBannerUrl = v; }],
@@ -1173,6 +1247,34 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
         res.status(400).json({
           error:
             'welcomeBackgroundUrl: Gambar background tidak dapat dimuat (link Discord CDN mungkin sudah kedaluwarsa atau terhapus). Gunakan link gambar baru atau unggah langsung lewat tombol Upload Gambar.',
+        });
+        return;
+      }
+    }
+  }
+
+  if (body.verifyBannerUrl !== undefined && gData.verifyBannerUrl !== prevVerifyBanner) {
+    clearCachedImagePrefix(`verify-${guildId}`);
+  }
+  if (body.ticketBannerUrl !== undefined && gData.ticketBannerUrl !== prevTicketBanner) {
+    clearCachedImagePrefix(`ticket-${guildId}`);
+  }
+  if (body.paymentLogImageUrl !== undefined && gData.paymentLogImageUrl !== prevPaymentLogImage) {
+    clearCachedImagePrefix(`paylog-${guildId}`);
+  }
+  if (body.qrisImageUrl !== undefined && gData.qrisImageUrl !== prevQrisImage) {
+    clearCachedImagePrefix(`qris-${guildId}`);
+    if (gData.qrisImageUrl) {
+      const warmedQris = await fetchCachedImageAttachment(
+        gData.qrisImageUrl,
+        `qris-${guildId}`,
+        'qris-code'
+      );
+      if (!warmedQris) {
+        gData.qrisImageUrl = prevQrisImage;
+        res.status(400).json({
+          error:
+            'qrisImageUrl: Gambar QRIS tidak dapat dimuat (link Discord CDN mungkin sudah kedaluwarsa atau terhapus). Gunakan link baru yang aktif atau unggah langsung lewat tombol Upload Gambar.',
         });
         return;
       }
@@ -1293,6 +1395,10 @@ app.post('/api/bot/ticket-panel/send', async (req: Request, res: Response) => {
   const body = req.body as {
     guildId?: unknown;
     channelId?: unknown;
+    purchaseLogChannelId?: unknown;
+    purchaseCategoryId?: unknown;
+    reportCategoryId?: unknown;
+    questionCategoryId?: unknown;
     title?: unknown;
     description?: unknown;
     footer?: unknown;
@@ -1316,6 +1422,22 @@ app.post('/api/bot/ticket-panel/send', async (req: Request, res: Response) => {
   }
 
   const gData = ensureGuildData(store, guildId);
+  if (typeof body.purchaseLogChannelId === 'string') {
+    const logId = isSnowflakeOrEmpty(body.purchaseLogChannelId);
+    if (logId !== null) gData.ticket.purchaseLogChannelId = logId;
+  }
+  if (typeof body.purchaseCategoryId === 'string') {
+    const catId = isSnowflakeOrEmpty(body.purchaseCategoryId);
+    if (catId !== null) gData.ticket.purchaseCategoryId = catId;
+  }
+  if (typeof body.reportCategoryId === 'string') {
+    const catId = isSnowflakeOrEmpty(body.reportCategoryId);
+    if (catId !== null) gData.ticket.reportCategoryId = catId;
+  }
+  if (typeof body.questionCategoryId === 'string') {
+    const catId = isSnowflakeOrEmpty(body.questionCategoryId);
+    if (catId !== null) gData.ticket.questionCategoryId = catId;
+  }
   if (typeof body.bannerUrl === 'string') {
     const trimmedBanner = body.bannerUrl.trim();
     if (!trimmedBanner) {
@@ -1365,15 +1487,80 @@ app.post('/api/bot/ticket-panel/send', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/bot/tickets/close', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot sedang offline. Sambungkan bot terlebih dahulu.' });
+    return;
+  }
+  const body = req.body as { guildId?: unknown; channelId?: unknown };
+  const guildId = resolveStoreGuildId(body.guildId);
+  const channelId = isSnowflakeOrEmpty(typeof body.channelId === 'string' ? body.channelId : '');
+  if (!guildId || !channelId) {
+    res.status(400).json({ error: 'Server atau channel tiket tidak valid.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const ch = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  const chName = ch && 'name' in ch && typeof ch.name === 'string' ? ch.name : channelId;
+  if (ch && 'delete' in ch && typeof ch.delete === 'function') {
+    await ch.delete('Ditutup/dihapus dari Dashboard').catch(() => undefined);
+  }
+  gData.activeTickets = gData.activeTickets.filter((t) => t.channelId !== channelId);
+  syncActiveTicketsWithDiscord(guild, gData);
+  saveStore(store);
+  pushLog('ticket', `Tiket #${chName} dihapus dari dashboard`, guild.name);
+  res.json({ ok: true, guildId, guildData: gData });
+});
+
+app.post('/api/bot/tickets/cleanup-orphans', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot sedang offline. Sambungkan bot terlebih dahulu.' });
+    return;
+  }
+  const body = req.body as { guildId?: unknown };
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Server tidak valid.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  let removed = 0;
+  for (const ch of Array.from(guild.channels.cache.values())) {
+    if (ch.type !== ChannelType.GuildText) continue;
+    const parsed = parseTicketChannelName(ch.name);
+    if (!parsed) continue;
+    const expectedParentId = getExpectedTicketCategoryId(gData, parsed.type);
+    if (!expectedParentId || !guild.channels.cache.has(expectedParentId)) continue;
+    if ((ch.parentId ?? null) === expectedParentId) continue;
+    await ch.delete('Hapus tiket duplikat di luar kategori dari Dashboard').catch(() => undefined);
+    gData.activeTickets = gData.activeTickets.filter((t) => t.channelId !== ch.id);
+    removed += 1;
+    pushLog('ticket', `Tiket luar kategori #${ch.name} dihapus`, guild.name);
+  }
+  syncActiveTicketsWithDiscord(guild, gData);
+  saveStore(store);
+  res.json({ ok: true, removed, guildId, guildData: gData });
+});
+
 app.post('/api/bot/products', async (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const body = req.body as Partial<ManualProduct> & { publishNow?: boolean; guildId?: string };
+  const guildId = resolveProductGuildId(body.guildId, body.channelId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
   }
 
   const gData = ensureGuildData(store, guildId);
-  const body = req.body as Partial<ManualProduct> & { publishNow?: boolean };
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
   if (!name) {
     res.status(400).json({ error: 'Nama produk wajib diisi.' });
@@ -1515,6 +1702,8 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
 
   triggerAutoPushIfEnabled();
   res.status(201).json({
+    guildId,
+    guildData: gData,
     product,
     products: gData.products,
     published,
@@ -1523,7 +1712,8 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
 });
 
 app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const body = req.body as Partial<ManualProduct> & { guildId?: string };
+  const guildId = resolveProductGuildId(body.guildId ?? req.query.guildId, body.channelId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
@@ -1532,11 +1722,9 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
   const gData = ensureGuildData(store, guildId);
   const existing = gData.products.find((p) => p.id === req.params.id);
   if (!existing) {
-    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    res.status(404).json({ error: 'Produk tidak ditemukan di server terpilih.' });
     return;
   }
-
-  const body = req.body as Partial<ManualProduct>;
   const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 100) : existing.name;
   const priceNum =
     body.price !== undefined
@@ -1654,11 +1842,11 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
   saveStore(store);
   triggerAutoPushIfEnabled();
 
-  res.json({ product: existing, products: gData.products });
+  res.json({ guildId, guildData: gData, product: existing, products: gData.products });
 });
 
 app.post('/api/bot/products/:id/publish', async (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const guildId = resolveProductGuildId(req.body?.guildId ?? req.query.guildId, req.body?.channelId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
@@ -1671,7 +1859,7 @@ app.post('/api/bot/products/:id/publish', async (req: Request, res: Response) =>
   const gData = ensureGuildData(store, guildId);
   const product = gData.products.find((p) => p.id === req.params.id);
   if (!product) {
-    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    res.status(404).json({ error: 'Produk tidak ditemukan di server terpilih.' });
     return;
   }
 
@@ -1698,7 +1886,7 @@ app.post('/api/bot/products/:id/publish', async (req: Request, res: Response) =>
       channelId: targetChannelId,
       ctx: runtimeCtx,
     });
-    res.json({ ok: true, ...result, product, products: gData.products });
+    res.json({ ok: true, guildId, guildData: gData, ...result, product, products: gData.products });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal mengirim produk ke channel Discord.';
     res.status(400).json({ error: msg });
@@ -1706,7 +1894,7 @@ app.post('/api/bot/products/:id/publish', async (req: Request, res: Response) =>
 });
 
 app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const guildId = resolveStoreGuildId(req.query.guildId ?? req.body?.guildId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
@@ -1714,14 +1902,14 @@ app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
   const gData = ensureGuildData(store, guildId);
   const idx = gData.products.findIndex((p) => p.id === req.params.id);
   if (idx === -1) {
-    res.status(404).json({ error: 'Produk tidak ditemukan.' });
+    res.status(404).json({ error: 'Produk tidak ditemukan di server terpilih.' });
     return;
   }
   const [removed] = gData.products.splice(idx, 1);
   saveStore(store);
-  pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus`, 'Dihapus dari katalog');
+  pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus`, `Server ${guildId}`);
   triggerAutoPushIfEnabled();
-  res.json({ products: gData.products });
+  res.json({ guildId, guildData: gData, products: gData.products });
 });
 
 app.put('/api/bot/automod', (req: Request, res: Response) => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { ImagePlus, PackagePlus, Pencil, Plus, RotateCcw, Save, Send, ShieldCheck, Ticket, Trash2, X } from 'lucide-react';
+import { ImagePlus, PackagePlus, Pencil, Plus, RefreshCw, RotateCcw, Save, Send, ShieldCheck, Ticket, Trash2, Wand2, X } from 'lucide-react';
 import type { BotStatusSnapshot, GuildViennaData, ManualProduct } from '../types';
 
 interface ViennaStoreTabProps {
@@ -28,6 +28,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     resetRoleId: '',
     ticketPanelChannelId: '',
     purchaseLogChannelId: '',
+    purchaseCategoryId: '',
+    reportCategoryId: '',
+    questionCategoryId: '',
     welcomeBackgroundUrl: '',
     verifyBannerUrl: '',
     ticketBannerUrl: '',
@@ -102,6 +105,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       resetRoleId: data.verify.resetRoleId ?? '',
       ticketPanelChannelId: data.ticket.panelChannelId ?? '',
       purchaseLogChannelId: data.ticket.purchaseLogChannelId ?? '',
+      purchaseCategoryId: data.ticket.purchaseCategoryId ?? '',
+      reportCategoryId: data.ticket.reportCategoryId ?? '',
+      questionCategoryId: data.ticket.questionCategoryId ?? '',
       welcomeBackgroundUrl: data.welcomeBackgroundUrl ?? '',
       verifyBannerUrl: data.verifyBannerUrl ?? '',
       ticketBannerUrl: data.ticketBannerUrl ?? '',
@@ -118,8 +124,10 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     setForm(buildFormFromGuildData(data));
     setProductForm((prev) => ({
       ...prev,
-      channelId: prev.channelId || data.orderChannelId || '',
+      channelId: data.orderChannelId || '',
     }));
+    setRowPublishChannels({});
+    setEditingProductId(null);
     setTicketPanelChannelId(data.ticket.panelChannelId ?? '');
     setTicketPanelTitle(data.ticket.panelTitle || DEFAULT_TICKET_TITLE);
     setTicketPanelDesc(data.ticket.panelDescription || DEFAULT_TICKET_DESC);
@@ -158,7 +166,23 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       return;
     }
     if (hydratedGuildRef.current === selectedGuildId) {
-      return;
+      let cancelled = false;
+      fetch(`/api/bot/guild-config?guildId=${encodeURIComponent(selectedGuildId)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data?.guildData) {
+            const fresh = data.guildData as GuildViennaData;
+            setActiveGuildData((prev) =>
+              prev && prev.guildId === fresh.guildId
+                ? { ...prev, activeTickets: fresh.activeTickets, invoices: fresh.invoices, products: fresh.products }
+                : fresh
+            );
+          }
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
     }
     let cancelled = false;
     setLoadingGuildConfig(true);
@@ -184,6 +208,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     status.guilds[0] ??
     null;
   const textChannels = primaryGuild?.channels.filter((c) => c.type === 'text') ?? [];
+  const categories = primaryGuild?.channels.filter((c) => c.type === 'category') ?? [];
   const roles = primaryGuild?.roles ?? [];
 
   function resolveSelectValue(value: string, allowedIds: Set<string>, hasList: boolean): string {
@@ -194,6 +219,101 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
 
   const roleIdSet = new Set(roles.map((r) => r.id));
   const textChannelIdSet = new Set(textChannels.map((c) => c.id));
+  const categoryIdSet = new Set(categories.map((c) => c.id));
+
+  const groupedTextChannels = (() => {
+    const groups = new Map<string, typeof textChannels>();
+    for (const ch of textChannels) {
+      const label = ch.parentName?.trim() || 'Tanpa Kategori';
+      const arr = groups.get(label) ?? [];
+      arr.push(ch);
+      groups.set(label, arr);
+    }
+    return Array.from(groups.entries());
+  })();
+
+  function renderGroupedChannelOptions() {
+    return groupedTextChannels.map(([groupName, chList]) => (
+      <optgroup key={groupName} label={`📁 ${groupName}`}>
+        {chList.map((ch) => (
+          <option key={ch.id} value={ch.id}>
+            #{ch.name}
+          </option>
+        ))}
+      </optgroup>
+    ));
+  }
+
+  function handleAutoDetectServerMappings() {
+    if (!primaryGuild) return;
+    const matchText = (patterns: RegExp[]) => {
+      for (const rx of patterns) {
+        const found = textChannels.find((c) => rx.test(c.name) || rx.test(c.parentName ?? ''));
+        if (found) return found.id;
+      }
+      return '';
+    };
+    const matchTextNameOnly = (patterns: RegExp[]) => {
+      for (const rx of patterns) {
+        const found = textChannels.find((c) => rx.test(c.name));
+        if (found) return found.id;
+      }
+      return '';
+    };
+    const matchCategory = (patterns: RegExp[]) => {
+      for (const rx of patterns) {
+        const found = categories.find((c) => rx.test(c.name));
+        if (found) return found.id;
+      }
+      return '';
+    };
+    const matchRole = (patterns: RegExp[]) => {
+      for (const rx of patterns) {
+        const found = roles.find((r) => !r.managed && rx.test(r.name));
+        if (found) return found.id;
+      }
+      return '';
+    };
+
+    const detected: Partial<typeof form> = {
+      adminRoleId: matchRole([/admin|owner|founder|ceo|staff|mod/i]),
+      verifyRoleId: matchRole([/verif|member|buyer|customer|citizen/i]),
+      resetRoleId: matchRole([/unverif|reset|guest|pending|visitor/i]),
+      verifyChannelId: matchText([/verif/i]),
+      ticketPanelChannelId: matchTextNameOnly([/ticket|tiket|open[-_ ]?ticket|panel[-_ ]?ticket/i]),
+      orderChannelId: matchTextNameOnly([/order|pricelist|catalog|katalog|store|shop|robux|produk/i]),
+      purchaseLogChannelId: matchText([/purch|purches|puchas|payment[-_ ]?log|pay[-_ ]?log|buy[-_ ]?log|vouch|transaksi/i]),
+      welcomeChannelId: matchText([/welcome|selamat[-_ ]?datang|lobby|greet/i]),
+      inviterChannelId: matchText([/invite|inviter/i]),
+      purchaseCategoryId: matchCategory([/ticket|tiket|order|buy|purch|purches|store|shop/i]),
+      reportCategoryId: matchCategory([/report|lapor|ticket|tiket|support/i]),
+      questionCategoryId: matchCategory([/ask|tanya|question|help|support|ticket|tiket/i]),
+    };
+
+    let matchedCount = 0;
+    setForm((prev) => {
+      const next = { ...prev };
+      for (const [k, v] of Object.entries(detected) as Array<[keyof typeof form, string]>) {
+        if (v) {
+          next[k] = v;
+          matchedCount += 1;
+        }
+      }
+      return next;
+    });
+    if (detected.ticketPanelChannelId) {
+      setTicketPanelChannelId(detected.ticketPanelChannelId);
+    }
+    dirtyRef.current = true;
+    setIsDirty(true);
+    setFeedback({
+      type: matchedCount > 0 ? 'ok' : 'err',
+      text:
+        matchedCount > 0
+          ? `Terdeteksi otomatis ${matchedCount} channel/kategori/role di ${primaryGuild.name}. Periksa lalu klik Simpan Pemetaan.`
+          : `Belum ada nama channel/kategori/role yang cocok otomatis di ${primaryGuild.name}. Pilih manual dari dropdown.`,
+    });
+  }
 
   useEffect(() => {
     if (textChannels.length > 0 && !textChannels.some((c) => c.id === rolePanelChannelId)) {
@@ -213,6 +333,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     setSaving(true);
     const hasRoles = roles.length > 0;
     const hasChannels = textChannels.length > 0;
+    const hasCategories = categories.length > 0;
     const cleanPayload = {
       ...form,
       guildId: primaryGuild?.id || selectedGuildId,
@@ -225,6 +346,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       verifyChannelId: resolveSelectValue(form.verifyChannelId, textChannelIdSet, hasChannels),
       ticketPanelChannelId: resolveSelectValue(form.ticketPanelChannelId, textChannelIdSet, hasChannels),
       purchaseLogChannelId: resolveSelectValue(form.purchaseLogChannelId, textChannelIdSet, hasChannels),
+      purchaseCategoryId: resolveSelectValue(form.purchaseCategoryId, categoryIdSet, hasCategories),
+      reportCategoryId: resolveSelectValue(form.reportCategoryId, categoryIdSet, hasCategories),
+      questionCategoryId: resolveSelectValue(form.questionCategoryId, categoryIdSet, hasCategories),
     };
     try {
       const res = await fetch('/api/bot/vienna-config', {
@@ -351,6 +475,10 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         body: JSON.stringify({
           guildId: primaryGuild?.id || selectedGuildId,
           channelId: ticketPanelChannelId,
+          purchaseLogChannelId: resolveSelectValue(form.purchaseLogChannelId, textChannelIdSet, textChannels.length > 0),
+          purchaseCategoryId: resolveSelectValue(form.purchaseCategoryId, categoryIdSet, categories.length > 0),
+          reportCategoryId: resolveSelectValue(form.reportCategoryId, categoryIdSet, categories.length > 0),
+          questionCategoryId: resolveSelectValue(form.questionCategoryId, categoryIdSet, categories.length > 0),
           title: ticketPanelTitle,
           description: ticketPanelDesc,
           footer: ticketPanelFooter,
@@ -522,9 +650,36 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">Belum dipilih</option>
-            {textChannels.map((ch) => (
-              <option key={ch.id} value={ch.id}>
-                #{ch.name}
+            {renderGroupedChannelOptions()}
+          </select>
+        ) : (
+          <input
+            type="text"
+            value={form[key]}
+            onChange={(e) => updateFormField(key, e.target.value)}
+            placeholder="Discord Channel ID (18–19 digit)"
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+          />
+        )}
+      </div>
+    );
+  }
+
+  function renderCategoryField(label: string, key: keyof typeof form) {
+    const selectedValue = resolveSelectValue(form[key], categoryIdSet, categories.length > 0);
+    return (
+      <div>
+        <label className="block text-xs font-medium text-slate-300">{label}</label>
+        {categories.length > 0 ? (
+          <select
+            value={selectedValue}
+            onChange={(e) => updateFormField(key, e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">Otomatis / Tanpa kategori</option>
+            {categories.map((cat) => (
+              <option key={cat.id} value={cat.id}>
+                📁 {cat.name}
               </option>
             ))}
           </select>
@@ -533,7 +688,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
             type="text"
             value={form[key]}
             onChange={(e) => updateFormField(key, e.target.value)}
-            placeholder="Discord Channel ID (18–19 digit)"
+            placeholder="Discord Category ID (18–19 digit)"
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
           />
         )}
@@ -572,17 +727,122 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     );
   }
 
-  const activeTickets = activeGuildData?.activeTickets ?? guildData?.activeTickets ?? [];
-  const products = activeGuildData?.products ?? guildData?.products ?? [];
-  const invoices = activeGuildData?.invoices ?? guildData?.invoices ?? [];
+  const isMatchingActiveGuild = Boolean(activeGuildData && activeGuildData.guildId === (primaryGuild?.id || selectedGuildId));
+  const scopedGuildData = isMatchingActiveGuild
+    ? activeGuildData
+    : guildData?.guildId === (primaryGuild?.id || selectedGuildId)
+      ? guildData
+      : null;
+  const activeTickets = scopedGuildData?.activeTickets ?? [];
+  const orphanTicketsCount = activeTickets.filter((t) => t.inExpectedCategory === false).length;
+  const products = scopedGuildData?.products ?? [];
+  const invoices = scopedGuildData?.invoices ?? [];
+  const [ticketActionBusy, setTicketActionBusy] = useState<string | null>(null);
+  const [ticketActionMsg, setTicketActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  async function handleSyncTickets() {
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
+    if (!targetGuildId) return;
+    setTicketActionBusy('sync');
+    setTicketActionMsg(null);
+    try {
+      const res = await fetch(`/api/bot/guild-config?guildId=${encodeURIComponent(targetGuildId)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Gagal menyinkronkan tiket.');
+      if (data.guildData) {
+        const fresh = data.guildData as GuildViennaData;
+        setActiveGuildData((prev) =>
+          prev && prev.guildId === fresh.guildId
+            ? { ...prev, activeTickets: fresh.activeTickets, invoices: fresh.invoices }
+            : fresh
+        );
+        setTicketActionMsg({
+          type: 'ok',
+          text: `${fresh.activeTickets.length} tiket aktif ditemukan di Discord.`,
+        });
+      }
+      await onRefresh();
+    } catch (err) {
+      setTicketActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menyinkronkan tiket.',
+      });
+    } finally {
+      setTicketActionBusy(null);
+    }
+  }
+
+  async function handleCloseTicket(channelId: string, code: string) {
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
+    if (!targetGuildId) return;
+    setTicketActionBusy(channelId);
+    setTicketActionMsg(null);
+    try {
+      const res = await fetch('/api/bot/tickets/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guildId: targetGuildId, channelId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Gagal menghapus tiket.');
+      if (data.guildData) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+      }
+      setTicketActionMsg({ type: 'ok', text: `Tiket #${code} berhasil dihapus dari Discord.` });
+      await onRefresh();
+    } catch (err) {
+      setTicketActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus tiket.',
+      });
+    } finally {
+      setTicketActionBusy(null);
+    }
+  }
+
+  async function handleCleanupOrphanTickets() {
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
+    if (!targetGuildId) return;
+    setTicketActionBusy('cleanup');
+    setTicketActionMsg(null);
+    try {
+      const res = await fetch('/api/bot/tickets/cleanup-orphans', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guildId: targetGuildId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Gagal membersihkan tiket di luar kategori.');
+      if (data.guildData) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+      }
+      setTicketActionMsg({
+        type: 'ok',
+        text: `${data.removed ?? 0} tiket duplikat di luar kategori berhasil dihapus.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setTicketActionMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal membersihkan tiket di luar kategori.',
+      });
+    } finally {
+      setTicketActionBusy(null);
+    }
+  }
 
   function resetProductForm() {
     setEditingProductId(null);
+    const defaultOrderCh = resolveSelectValue(
+      scopedGuildData?.orderChannelId ?? '',
+      textChannelIdSet,
+      textChannels.length > 0
+    );
     setProductForm({
       name: '',
       code: '',
       price: '',
-      channelId: activeGuildData?.orderChannelId ?? guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
+      channelId: defaultOrderCh || textChannels[0]?.id || '',
       sellerName: '',
       sellerQrisUrl: '',
       imageUrl: '',
@@ -594,11 +854,16 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   function startEditProduct(p: ManualProduct) {
     setEditingProductId(p.id);
     setProductFeedback(null);
+    const safeCh = resolveSelectValue(
+      p.channelId || scopedGuildData?.orderChannelId || '',
+      textChannelIdSet,
+      textChannels.length > 0
+    );
     setProductForm({
       name: p.name,
       code: p.code,
       price: String(p.price),
-      channelId: p.channelId || activeGuildData?.orderChannelId || guildData?.orderChannelId || '',
+      channelId: safeCh,
       sellerName: p.sellerName ?? '',
       sellerQrisUrl: p.sellerQrisUrl ?? '',
       imageUrl: p.imageUrl ?? '',
@@ -610,6 +875,8 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   async function saveProduct(publishNow: boolean) {
     setProductFeedback(null);
     setProductBusy(true);
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
+    const serverLabel = primaryGuild?.name ?? 'server terpilih';
     try {
       const endpoint = editingProductId ? `/api/bot/products/${editingProductId}` : '/api/bot/products';
       const method = editingProductId ? 'PUT' : 'POST';
@@ -618,6 +885,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...productForm,
+          guildId: targetGuildId,
           price: Number(productForm.price.replace(/[^\d]/g, '') || 0),
           publishNow: !editingProductId && publishNow,
         }),
@@ -627,29 +895,35 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         setProductFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan produk.' });
         return;
       }
+      if (data.guildData && data.guildId === targetGuildId) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+      }
 
       if (editingProductId && publishNow && data.product?.id) {
         const pubRes = await fetch(`/api/bot/products/${data.product.id}/publish`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ channelId: productForm.channelId }),
+          body: JSON.stringify({ guildId: targetGuildId, channelId: productForm.channelId }),
         });
         const pubData = await pubRes.json();
         if (!pubRes.ok) {
           setProductFeedback({
             type: 'err',
-            text: `Produk diperbarui, tetapi gagal dikirim: ${pubData.error ?? 'Error tidak diketahui'}`,
+            text: `Produk diperbarui di ${serverLabel}, tetapi gagal dikirim: ${pubData.error ?? 'Error tidak diketahui'}`,
           });
           await onRefresh();
           return;
         }
-        setProductFeedback({ type: 'ok', text: 'Produk diperbarui dan kartu berhasil dikirim ke channel Discord!' });
+        if (pubData.guildData && pubData.guildId === targetGuildId) {
+          setActiveGuildData(pubData.guildData as GuildViennaData);
+        }
+        setProductFeedback({ type: 'ok', text: `Produk diperbarui dan kartu berhasil dikirim ke ${serverLabel}!` });
       } else if (data.publishError) {
-        setProductFeedback({ type: 'err', text: `Produk tersimpan, tetapi belum terkirim: ${data.publishError}` });
+        setProductFeedback({ type: 'err', text: `Produk tersimpan di ${serverLabel}, tetapi belum terkirim: ${data.publishError}` });
       } else if (data.published) {
-        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan dan dikirim ke Discord!` });
+        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan dan dikirim ke ${serverLabel}!` });
       } else {
-        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan.` });
+        setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan ke katalog ${serverLabel}.` });
       }
       resetProductForm();
       await onRefresh();
@@ -661,6 +935,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   }
 
   async function publishExistingProduct(product: ManualProduct) {
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
     const channelId = rowPublishChannels[product.id] ?? product.channelId;
     setProductFeedback(null);
     setProductBusy(true);
@@ -668,14 +943,17 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       const res = await fetch(`/api/bot/products/${product.id}/publish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channelId }),
+        body: JSON.stringify({ guildId: targetGuildId, channelId }),
       });
       const data = await res.json();
       if (!res.ok) {
         setProductFeedback({ type: 'err', text: data.error ?? 'Gagal mengirim produk ke Discord.' });
         return;
       }
-      setProductFeedback({ type: 'ok', text: `Kartu "${product.name}" berhasil dikirim ke channel pilihan.` });
+      if (data.guildData && data.guildId === targetGuildId) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+      }
+      setProductFeedback({ type: 'ok', text: `Kartu "${product.name}" berhasil dikirim ke ${primaryGuild?.name ?? 'server terpilih'}.` });
       await onRefresh();
     } catch {
       setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -685,17 +963,24 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   }
 
   async function deleteProduct(product: ManualProduct) {
+    const targetGuildId = primaryGuild?.id || selectedGuildId;
     setProductFeedback(null);
     setProductBusy(true);
     try {
-      const res = await fetch(`/api/bot/products/${product.id}`, { method: 'DELETE' });
+      const res = await fetch(
+        `/api/bot/products/${product.id}?guildId=${encodeURIComponent(targetGuildId)}`,
+        { method: 'DELETE' }
+      );
       const data = await res.json();
       if (!res.ok) {
         setProductFeedback({ type: 'err', text: data.error ?? 'Gagal menghapus produk.' });
         return;
       }
+      if (data.guildData && data.guildId === targetGuildId) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+      }
       if (editingProductId === product.id) resetProductForm();
-      setProductFeedback({ type: 'ok', text: `Produk "${product.name}" dihapus.` });
+      setProductFeedback({ type: 'ok', text: `Produk "${product.name}" dihapus dari katalog ${primaryGuild?.name ?? 'server terpilih'}.` });
       await onRefresh();
     } catch {
       setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -746,6 +1031,16 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   ))}
                 </select>
               )}
+              {primaryGuild && (
+                <button
+                  type="button"
+                  onClick={handleAutoDetectServerMappings}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1.5 text-xs font-medium text-indigo-200 transition-colors hover:bg-indigo-500/20"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  Deteksi Otomatis
+                </button>
+              )}
               {activeGuildData && (
                 <span className="font-mono text-[11px] text-slate-500">
                   App {activeGuildData.applicationId}
@@ -768,6 +1063,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
               {renderChannelField('Channel Purchase Log', 'purchaseLogChannelId')}
               {renderChannelField('Channel Welcome Banner', 'welcomeChannelId')}
               {renderChannelField('Channel Inviter Log', 'inviterChannelId')}
+              {renderCategoryField('Category Tiket Buy / Purchase', 'purchaseCategoryId')}
+              {renderCategoryField('Category Tiket Report', 'reportCategoryId')}
+              {renderCategoryField('Category Tiket Ask / Question', 'questionCategoryId')}
             </div>
 
             <div className="border-t border-slate-800 pt-4 space-y-3">
@@ -880,35 +1178,93 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
 
         <div className="space-y-6 lg:col-span-5">
           <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-100">Tiket Aktif</h2>
-              <span className="font-mono text-xs tabular-nums text-slate-400">
-                {activeTickets.length} terbuka
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-semibold text-slate-100">Tiket Aktif</h2>
+                <span className="font-mono text-xs tabular-nums text-slate-400">
+                  {activeTickets.length} terbuka
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {orphanTicketsCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={ticketActionBusy !== null}
+                    onClick={() => void handleCleanupOrphanTickets()}
+                    className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Hapus Luar Kategori ({orphanTicketsCount})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={ticketActionBusy !== null}
+                  onClick={() => void handleSyncTickets()}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${ticketActionBusy === 'sync' ? 'animate-spin' : ''}`} />
+                  Sinkron
+                </button>
+              </div>
             </div>
             <p className="mt-1 text-sm text-slate-400">
-              Member dengan Member role dibatasi maksimal 1 tiket aktif lintas kategori Buy, Report, dan Ask.
+              Terdeteksi otomatis dari channel tiket di {primaryGuild?.name ?? 'server'}. Member dibatasi maksimal 1 tiket aktif.
             </p>
+            {ticketActionMsg && (
+              <p
+                className={`mt-2 text-xs font-medium ${
+                  ticketActionMsg.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {ticketActionMsg.text}
+              </p>
+            )}
 
             {activeTickets.length === 0 ? (
-              <div className="mt-6 rounded-lg border border-slate-800 bg-slate-950 p-6 text-center text-sm text-slate-400">
+              <div className="mt-5 rounded-lg border border-slate-800 bg-slate-950 p-6 text-center text-sm text-slate-400">
                 Belum ada tiket terbuka saat ini.
               </div>
             ) : (
               <ul className="mt-4 divide-y divide-slate-800">
-                {activeTickets.map((t) => (
-                  <li key={t.code} className="flex items-center justify-between py-3 text-sm">
-                    <div>
-                      <p className="font-medium text-slate-200">
-                        #{t.code} · {t.type.toUpperCase()}
-                      </p>
-                      <p className="text-xs text-slate-400">Pembuat: {t.username}</p>
-                    </div>
-                    <span className="font-mono text-xs text-slate-400">
-                      {new Date(t.createdAt).toLocaleDateString('id-ID')}
-                    </span>
-                  </li>
-                ))}
+                {activeTickets.map((t) => {
+                  const categoryName = t.parentId
+                    ? categories.find((c) => c.id === t.parentId)?.name ?? null
+                    : null;
+                  const isOrphan = t.inExpectedCategory === false;
+                  return (
+                    <li key={t.channelId || t.code} className="flex items-center justify-between gap-3 py-3 text-sm">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium text-slate-200">
+                            #{t.code} · {t.type.toUpperCase()}
+                          </p>
+                          {isOrphan ? (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                              Di luar kategori
+                            </span>
+                          ) : categoryName ? (
+                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                              {categoryName}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-slate-400">
+                          Pembuat: {t.username} · {new Date(t.createdAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={ticketActionBusy !== null}
+                        onClick={() => void handleCloseTicket(t.channelId, t.code)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Hapus
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -944,12 +1300,67 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
                 >
                   <option value="">Pilih channel...</option>
-                  {textChannels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      #{ch.name}
-                    </option>
-                  ))}
+                  {renderGroupedChannelOptions()}
                 </select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400">Channel Purchase Log</label>
+                  <select
+                    value={resolveSelectValue(form.purchaseLogChannelId, textChannelIdSet, textChannels.length > 0)}
+                    onChange={(e) => updateFormField('purchaseLogChannelId', e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Belum dipilih</option>
+                    {renderGroupedChannelOptions()}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400">Category Tiket Buy</label>
+                  <select
+                    value={resolveSelectValue(form.purchaseCategoryId, categoryIdSet, categories.length > 0)}
+                    onChange={(e) => updateFormField('purchaseCategoryId', e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Otomatis</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        📁 {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400">Category Tiket Report</label>
+                  <select
+                    value={resolveSelectValue(form.reportCategoryId, categoryIdSet, categories.length > 0)}
+                    onChange={(e) => updateFormField('reportCategoryId', e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Otomatis</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        📁 {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400">Category Tiket Ask</label>
+                  <select
+                    value={resolveSelectValue(form.questionCategoryId, categoryIdSet, categories.length > 0)}
+                    onChange={(e) => updateFormField('questionCategoryId', e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="">Otomatis</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        📁 {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div>
@@ -1085,11 +1496,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
                 >
                   <option value="">Pilih channel...</option>
-                  {textChannels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      #{ch.name}
-                    </option>
-                  ))}
+                  {renderGroupedChannelOptions()}
                 </select>
               </div>
 
@@ -1220,18 +1627,43 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       </div>
 
       <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-800 pb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
               Tambah &amp; Terbitkan Produk Manual
             </h2>
             <p className="mt-1 text-sm text-slate-400">
-              Buat katalog produk manual lengkap dengan kode produk, pilih channel Discord tempat kartu dikeluarkan, lalu tombol Buy akan otomatis membuat format pembelian, invoice QRIS, dan mengirim QRIS saat diminta.
+              Buat katalog produk manual khusus untuk <strong>{primaryGuild?.name ?? 'server terpilih'}</strong>, pilih channel Discord tujuan, lalu tombol Buy otomatis membuat format pembelian, invoice QRIS, dan mengirim QRIS saat diminta.
             </p>
           </div>
-          <span className="font-mono text-xs tabular-nums text-slate-400">
-            {products.length} produk
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {status.guilds.length > 0 && (
+              <select
+                aria-label="Pilih Server Katalog Produk"
+                value={primaryGuild?.id ?? selectedGuildId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  hydratedGuildRef.current = '';
+                  dirtyRef.current = false;
+                  setIsDirty(false);
+                  setFeedback(null);
+                  setProductFeedback(null);
+                  setSelectedGuildId(nextId);
+                  setRolePanelItems([{ roleId: '', label: '', emoji: '' }]);
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
+              >
+                {status.guilds.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <span className="font-mono text-xs tabular-nums text-slate-400">
+              {products.length} produk
+            </span>
+          </div>
         </div>
 
         <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -1277,11 +1709,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                     className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
                   >
                     <option value="">Pilih channel untuk kartu produk...</option>
-                    {textChannels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        #{ch.name}
-                      </option>
-                    ))}
+                    {renderGroupedChannelOptions()}
                   </select>
                 ) : (
                   <input
@@ -1494,7 +1922,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
 
         {products.length > 0 && (
           <div className="mt-6 overflow-x-auto border-t border-slate-800 pt-5">
-            <h3 className="mb-3 text-sm font-semibold text-slate-200">Daftar Produk Tersimpan</h3>
+            <h3 className="mb-3 text-sm font-semibold text-slate-200">
+              Daftar Produk Tersimpan · {primaryGuild?.name ?? 'Server Terpilih'}
+            </h3>
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-800 text-xs text-slate-400">
@@ -1508,7 +1938,11 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {products.map((prod) => {
-                  const selectedCh = rowPublishChannels[prod.id] ?? prod.channelId;
+                  const selectedCh = resolveSelectValue(
+                    rowPublishChannels[prod.id] ?? prod.channelId,
+                    textChannelIdSet,
+                    textChannels.length > 0
+                  );
                   return (
                     <tr key={prod.id} className="hover:bg-slate-800/25">
                       <td className="py-3 pr-4 font-mono text-xs font-semibold text-indigo-300">
@@ -1545,11 +1979,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                             className="rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
                           >
                             <option value="">Pilih channel...</option>
-                            {textChannels.map((ch) => (
-                              <option key={ch.id} value={ch.id}>
-                                #{ch.name}
-                              </option>
-                            ))}
+                            {renderGroupedChannelOptions()}
                           </select>
                         ) : (
                           <span className="font-mono text-xs text-slate-400">

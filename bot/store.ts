@@ -13,7 +13,7 @@ export const DEFAULT_GUILD_ID =
   (process.env.DISCORD_GUILD_ID ?? '').trim() || '1512484368466182174';
 
 export const DEFAULT_APPLICATION_ID =
-  (process.env.DISCORD_APPLICATION_ID ?? '').trim() || '1555753669729849354';
+  (process.env.DISCORD_APPLICATION_ID ?? '').trim();
 
 const DEFAULT_ASSETS = {
   welcomeBackgroundUrl: (process.env.WELCOME_BACKGROUND_URL ?? '').trim(),

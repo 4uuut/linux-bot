@@ -163,6 +163,8 @@ export interface ActiveTicket {
   productCode?: string;
   sellerName?: string;
   sellerUserId?: string;
+  parentId?: string | null;
+  inExpectedCategory?: boolean;
   createdAt: number;
 }
 

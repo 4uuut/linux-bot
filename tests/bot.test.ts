@@ -14,6 +14,7 @@ import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildVerifyContainer,
+  cleanupDuplicateOrphanTicketChannel,
   getEffectiveSellerRef,
   handleButton,
   handleGuildMemberAdd,
@@ -33,6 +34,7 @@ import {
   resolveInvoiceQrisConfig,
   resolveSellerMember,
   sanitizeSellerName,
+  syncActiveTicketsWithDiscord,
 } from '../bot/handlers.ts';
 import { applyDeclarativeUpdate, buildExportBundle } from '../bot/importer.ts';
 import { sanitizeBridgeStatus, verifyBridgeSecret } from '../bot/bridge.ts';
@@ -3347,6 +3349,218 @@ test('role:toggle button adds missing role, removes existing role, and rejects i
   const invalidInt = makeButtonInt('role:toggle:not-a-snowflake');
   await handleButton(client as never, invalidInt as never, ctx);
   assert.match(invalidInt._getMessages().join(' '), /tidak valid/i);
+});
+
+test('guild qrisImageUrl overrides QRIS_IMAGE_URL env and 40060 claim conflict prevents duplicate ticket, QRIS, ACC, and close actions', async () => {
+  const prevEnvQris = process.env.QRIS_IMAGE_URL;
+  process.env.QRIS_IMAGE_URL = 'https://cdn.example.com/old-env-qris.png';
+  const prioCtx = createRuntimeContext();
+  try {
+    const gData = ensureGuildData(prioCtx.getStore(), 'g-qris-prio');
+    gData.qrisImageUrl = '/api/bot/assets/qrisimageurl-newtest.jpg';
+    const cfg = resolveInvoiceQrisConfig({
+      guildId: 'g-qris-prio',
+      gData,
+      invoice: {
+        id: 'inv-prio',
+        ticketCode: 'PRIO1',
+        channelId: 'ch-prio',
+        invoiceMessageId: 'm-1',
+        reviewMessageId: null,
+        buyerId: 'buyer-1',
+        submittedById: null,
+        product: 'Order Biasa',
+        amount: 25000,
+        proofUrl: null,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    });
+    assert.equal(cfg.url, '/api/bot/assets/qrisimageurl-newtest.jpg');
+  } finally {
+    if (prevEnvQris === undefined) {
+      delete process.env.QRIS_IMAGE_URL;
+    } else {
+      process.env.QRIS_IMAGE_URL = prevEnvQris;
+    }
+  }
+
+  // Simulate a second bot instance receiving 40060 Interaction already acknowledged
+  const ctx = createRuntimeContext();
+  const gData = ensureGuildData(ctx.getStore(), 'g-claim-40060');
+  gData.adminRoleId = 'role-admin';
+  gData.ticket.purchaseLogChannelId = 'ch-log';
+  let createdChannels = 0;
+  let sentMessages = 0;
+  let logMessages = 0;
+  let deletedChannel = false;
+
+  const guild = {
+    id: 'g-claim-40060',
+    name: 'Test Server',
+    roles: { everyone: { id: 'everyone' } },
+    channels: {
+      cache: {
+        get: (id: string) =>
+          id === 'ch-log'
+            ? {
+                id: 'ch-log',
+                isTextBased: () => true,
+                send: async () => {
+                  logMessages += 1;
+                  return { id: 'log-1' };
+                },
+              }
+            : undefined,
+      },
+      create: async () => {
+        createdChannels += 1;
+        return {
+          id: `ch-created-${createdChannels}`,
+          url: `https://discord.com/channels/g/${createdChannels}`,
+          send: async () => {
+            sentMessages += 1;
+            return { id: 'msg-1' };
+          },
+        };
+      },
+    },
+  };
+
+  const client = { user: { id: 'bot-1' } };
+  const adminMember = {
+    id: 'admin-1',
+    roles: { cache: new Map([['role-admin', { id: 'role-admin' }]]) },
+    permissions: { has: () => true },
+  };
+  const inv = {
+    id: 'inv-40060',
+    ticketCode: 'CLM01',
+    channelId: 'ch-ticket',
+    invoiceMessageId: 'msg-inv',
+    reviewMessageId: null,
+    buyerId: 'buyer-1',
+    submittedById: null,
+    product: 'Paket Test',
+    amount: 10000,
+    proofUrl: null,
+    status: 'unpaid' as const,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.invoices.push(inv);
+  gData.activeTickets.push({
+    code: 'CLM01',
+    channelId: 'ch-ticket',
+    userId: 'buyer-1',
+    username: 'buyer',
+    type: 'purchase',
+    createdAt: Date.now(),
+  });
+
+  const makeConflictBtn = (customId: string) => ({
+    customId,
+    guild,
+    guildId: guild.id,
+    channelId: 'ch-ticket',
+    channel: {
+      id: 'ch-ticket',
+      isTextBased: () => true,
+      send: async () => {
+        sentMessages += 1;
+        return { id: 'qris-msg' };
+      },
+      delete: async () => {
+        deletedChannel = true;
+      },
+    },
+    user: { id: 'admin-1', username: 'admin', tag: 'admin#0001' },
+    member: adminMember,
+    deferred: false,
+    replied: false,
+    deferReply: async () => {
+      const err = Object.assign(new Error('Interaction has already been acknowledged.'), { code: 40060 });
+      throw err;
+    },
+    editReply: async () => {
+      sentMessages += 1;
+    },
+    reply: async () => {
+      sentMessages += 1;
+    },
+  });
+
+  await handleButton(client as never, makeConflictBtn('vienna_ticket_buy') as never, ctx);
+  await handleButton(client as never, makeConflictBtn('vienna_ticket_qris:inv-40060') as never, ctx);
+  await handleButton(client as never, makeConflictBtn('vienna_qris_acc:inv-40060') as never, ctx);
+  await handleButton(client as never, makeConflictBtn('vienna_ticket_close:CLM01') as never, ctx);
+
+  assert.equal(createdChannels, 0, '40060 conflict must not create duplicate ticket channel');
+  assert.equal(sentMessages, 0, '40060 conflict must not send duplicate QRIS or reply');
+  assert.equal(logMessages, 0, '40060 conflict must not send duplicate purchase log');
+  assert.equal(inv.status, 'unpaid', '40060 conflict must not mutate invoice status');
+  assert.equal(gData.activeTickets.length, 1, '40060 conflict must not remove active ticket');
+  assert.equal(deletedChannel, false, '40060 conflict must not delete channel');
+});
+
+test('syncActiveTicketsWithDiscord detects live tickets and cleanupDuplicateOrphanTicketChannel deletes stray outside-category duplicate in both race orders', async () => {
+  const ctx = createRuntimeContext();
+  const gData = ensureGuildData(ctx.getStore(), 'g-sync-dup');
+  gData.ticket.questionCategoryId = 'cat-ticket-log';
+
+  const now = Date.now();
+  const deleted: string[] = [];
+  const makeCh = (id: string, name: string, type: number, parentId: string | null, createdTimestamp: number) => ({
+    id,
+    name,
+    type,
+    parentId,
+    createdTimestamp,
+    delete: async () => {
+      deleted.push(id);
+    },
+  });
+
+  const catCh = makeCh('cat-ticket-log', 'CHANEL TIKET LOG', ChannelType.GuildCategory, null, now - 60_000);
+  const validTicket = makeCh('ch-valid', 'question-linuxsamp-8gjyd', ChannelType.GuildText, 'cat-ticket-log', now);
+  const orphanTicket = makeCh('ch-orphan', 'question-linuxsamp-8tnc4', ChannelType.GuildText, null, now + 500);
+  const cache = new Map([
+    [catCh.id, catCh],
+    [validTicket.id, validTicket],
+    [orphanTicket.id, orphanTicket],
+  ]);
+  const guild = { id: 'g-sync-dup', channels: { cache } };
+
+  // 1. Live sync discovers both tickets and flags the one outside category
+  gData.activeTickets = [
+    {
+      code: 'stale1',
+      channelId: 'ch-deleted',
+      userId: 'u1',
+      username: 'old',
+      type: 'question',
+      createdAt: now - 10_000,
+    },
+  ];
+  const changed = syncActiveTicketsWithDiscord(guild as never, gData);
+  assert.equal(changed, true);
+  assert.equal(gData.activeTickets.length, 2);
+  const syncedValid = gData.activeTickets.find((t) => t.channelId === 'ch-valid');
+  const syncedOrphan = gData.activeTickets.find((t) => t.channelId === 'ch-orphan');
+  assert.equal(syncedValid?.inExpectedCategory, true);
+  assert.equal(syncedOrphan?.inExpectedCategory, false);
+
+  // 2. Cleanup when triggered by valid inside-category channel deletes orphan duplicate
+  const removed1 = await cleanupDuplicateOrphanTicketChannel(guild as never, gData, validTicket, ctx);
+  assert.deepEqual(removed1, ['ch-orphan']);
+  assert.deepEqual(deleted, ['ch-orphan']);
+
+  // 3. Cleanup when triggered by orphan outside-category channel also deletes orphan duplicate
+  deleted.length = 0;
+  const removed2 = await cleanupDuplicateOrphanTicketChannel(guild as never, gData, orphanTicket, ctx);
+  assert.deepEqual(removed2, ['ch-orphan']);
+  assert.deepEqual(deleted, ['ch-orphan']);
 });
 
 

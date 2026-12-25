@@ -132,8 +132,11 @@ const processedInteractionIds = new Map<string, number>();
 const processedMemberAddKeys = new Map<string, number>();
 const memberAddInFlightKeys = new Set<string>();
 const ticketCreateInFlight = new Set<string>();
+const recentTicketCreatedAt = new Map<string, number>();
 const qrisSendInFlight = new Map<string, Promise<QrisInvoice>>();
 const recentQrisSentAt = new Map<string, { invoiceId: string; sentAt: number }>();
+const invoiceApproveInFlight = new Set<string>();
+const ticketCloseInFlight = new Set<string>();
 const inviteProcessingLocks = new Map<string, Promise<void>>();
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -186,20 +189,53 @@ function parseHexColor(hex: string, fallback = 0x4f46e5): number {
   return Number.parseInt(clean, 16);
 }
 
-async function deferEphemeralSafe(interaction: ButtonInteraction): Promise<boolean> {
+type InteractionClaimResult = 'deferred' | 'not_deferred' | 'claimed_by_other';
+
+function isInteractionClaimConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === 40060 || code === 10062;
+}
+
+async function deferEphemeralClaim(interaction: ButtonInteraction): Promise<InteractionClaimResult> {
   const candidate = interaction as unknown as {
     deferred?: boolean;
     replied?: boolean;
     deferReply?: (opts: { flags: number }) => Promise<unknown>;
   };
-  if (candidate.deferred || candidate.replied || typeof candidate.deferReply !== 'function') {
-    return Boolean(candidate.deferred);
+  if (candidate.deferred) return 'deferred';
+  if (candidate.replied || typeof candidate.deferReply !== 'function') {
+    return 'not_deferred';
   }
   try {
     await candidate.deferReply({ flags: MessageFlags.Ephemeral });
-    return true;
-  } catch {
-    return false;
+    return 'deferred';
+  } catch (err) {
+    if (isInteractionClaimConflict(err)) {
+      return 'claimed_by_other';
+    }
+    return 'not_deferred';
+  }
+}
+
+async function deferPublicClaim(interaction: ButtonInteraction): Promise<InteractionClaimResult> {
+  const candidate = interaction as unknown as {
+    deferred?: boolean;
+    replied?: boolean;
+    deferReply?: (opts?: Record<string, unknown>) => Promise<unknown>;
+  };
+  if (candidate.deferred) return 'deferred';
+  if (candidate.replied || typeof candidate.deferReply !== 'function') {
+    return 'not_deferred';
+  }
+  try {
+    await candidate.deferReply();
+    return 'deferred';
+  } catch (err) {
+    if (isInteractionClaimConflict(err)) {
+      return 'claimed_by_other';
+    }
+    return 'not_deferred';
   }
 }
 
@@ -250,6 +286,191 @@ function parseTicketButtonType(customId: string): TicketType | null {
     if (action === 'ask' || action === 'question') return 'question';
   }
   return null;
+}
+
+const TICKET_CHANNEL_NAME_RE = /^(purchase|report|question)-([a-z0-9]{1,20})-([a-z0-9]{4,8})$/i;
+
+export function parseTicketChannelName(
+  name: string
+): { type: TicketType; slug: string; code: string } | null {
+  const match = name.trim().match(TICKET_CHANNEL_NAME_RE);
+  if (!match) return null;
+  const rawType = match[1].toLowerCase();
+  const type: TicketType =
+    rawType === 'purchase' ? 'purchase' : rawType === 'report' ? 'report' : 'question';
+  return {
+    type,
+    slug: match[2].toLowerCase(),
+    code: match[3],
+  };
+}
+
+export function getExpectedTicketCategoryId(gData: GuildViennaData, type: TicketType): string {
+  return (
+    type === 'purchase'
+      ? gData.ticket.purchaseCategoryId
+      : type === 'report'
+        ? gData.ticket.reportCategoryId
+        : gData.ticket.questionCategoryId
+  ).trim();
+}
+
+export function syncActiveTicketsWithDiscord(
+  guild: Guild,
+  gData: GuildViennaData
+): boolean {
+  const cache = guild.channels?.cache;
+  if (!cache || typeof cache.values !== 'function') return false;
+
+  const liveChannels = Array.from(cache.values());
+  if (liveChannels.length === 0) return false;
+
+  const liveById = new Map<string, { id: string; name: string; type: number; parentId: string | null; createdTimestamp: number }>();
+  for (const ch of liveChannels) {
+    const candidate = ch as unknown as {
+      id?: string;
+      name?: string;
+      type?: number;
+      parentId?: string | null;
+      createdTimestamp?: number;
+    };
+    if (!candidate.id || !candidate.name) continue;
+    liveById.set(candidate.id, {
+      id: candidate.id,
+      name: candidate.name,
+      type: candidate.type ?? -1,
+      parentId: candidate.parentId ?? null,
+      createdTimestamp: candidate.createdTimestamp ?? 0,
+    });
+  }
+
+  let changed = false;
+  const existingByChannelId = new Map<string, ActiveTicket>();
+  const kept: ActiveTicket[] = [];
+  for (const entry of gData.activeTickets) {
+    const live = liveById.get(entry.channelId);
+    if (!live) {
+      changed = true;
+      continue;
+    }
+    const expectedParentId = getExpectedTicketCategoryId(gData, entry.type);
+    const hasValidExpectedParent = Boolean(expectedParentId && liveById.has(expectedParentId));
+    const inExpectedCategory = !hasValidExpectedParent || live.parentId === expectedParentId;
+    if (entry.parentId !== live.parentId || entry.inExpectedCategory !== inExpectedCategory) {
+      entry.parentId = live.parentId;
+      entry.inExpectedCategory = inExpectedCategory;
+      changed = true;
+    }
+    existingByChannelId.set(entry.channelId, entry);
+    kept.push(entry);
+  }
+
+  for (const live of liveById.values()) {
+    if (live.type !== ChannelType.GuildText) continue;
+    if (existingByChannelId.has(live.id)) continue;
+    const parsed = parseTicketChannelName(live.name);
+    if (!parsed) continue;
+    const expectedParentId = getExpectedTicketCategoryId(gData, parsed.type);
+    const hasValidExpectedParent = Boolean(expectedParentId && liveById.has(expectedParentId));
+    const inExpectedCategory = !hasValidExpectedParent || live.parentId === expectedParentId;
+    kept.push({
+      code: parsed.code,
+      channelId: live.id,
+      userId: '',
+      username: parsed.slug,
+      type: parsed.type,
+      parentId: live.parentId,
+      inExpectedCategory,
+      createdAt: live.createdTimestamp || Date.now(),
+    });
+    changed = true;
+  }
+
+  if (changed) {
+    kept.sort((a, b) => b.createdAt - a.createdAt);
+    gData.activeTickets = kept;
+  }
+  return changed;
+}
+
+export async function cleanupDuplicateOrphanTicketChannel(
+  guild: Guild,
+  gData: GuildViennaData,
+  candidate: {
+    id: string;
+    name: string;
+    type?: number;
+    parentId?: string | null;
+    createdTimestamp?: number;
+    delete?: (reason?: string) => Promise<unknown>;
+  },
+  ctx: Pick<RuntimeContext, 'pushLog' | 'getStore'>
+): Promise<string[]> {
+  if (candidate.type !== undefined && candidate.type !== ChannelType.GuildText) return [];
+  const parsed = parseTicketChannelName(candidate.name);
+  if (!parsed) return [];
+
+  const expectedParentId = getExpectedTicketCategoryId(gData, parsed.type);
+  const cache = guild.channels?.cache;
+  if (!expectedParentId || !cache || typeof cache.values !== 'function') return [];
+  if (!cache.has(expectedParentId)) return [];
+
+  const candidateParentId = candidate.parentId ?? null;
+  const candidateTs = candidate.createdTimestamp ?? Date.now();
+  const samePrefix = `${parsed.type}-${parsed.slug}-`.toLowerCase();
+  const deletedIds: string[] = [];
+
+  const siblings = Array.from(cache.values()) as Array<{
+    id: string;
+    name: string;
+    type?: number;
+    parentId?: string | null;
+    createdTimestamp?: number;
+    delete?: (reason?: string) => Promise<unknown>;
+  }>;
+
+  if (candidateParentId === expectedParentId) {
+    // Candidate is in the configured category: delete any recent stray duplicate outside it.
+    for (const sib of siblings) {
+      if (sib.id === candidate.id) continue;
+      if (sib.type !== undefined && sib.type !== ChannelType.GuildText) continue;
+      if (!sib.name.toLowerCase().startsWith(samePrefix)) continue;
+      if ((sib.parentId ?? null) === expectedParentId) continue;
+      const sibTs = sib.createdTimestamp ?? 0;
+      if (sibTs > 0 && Math.abs(candidateTs - sibTs) > 30_000) continue;
+      if (typeof sib.delete === 'function') {
+        await sib.delete('Auto-cleanup: tiket duplikat di luar kategori').catch(() => undefined);
+      }
+      gData.activeTickets = gData.activeTickets.filter((t) => t.channelId !== sib.id);
+      deletedIds.push(sib.id);
+      ctx.pushLog('ticket', `Tiket duplikat #${sib.name} dihapus`, 'Berada di luar kategori tiket');
+    }
+    if (deletedIds.length > 0) {
+      saveStore(ctx.getStore());
+    }
+    return deletedIds;
+  }
+
+  // Candidate is outside the configured category: delete it if a valid sibling exists inside.
+  const hasValidSiblingInside = siblings.some((sib) => {
+    if (sib.id === candidate.id) return false;
+    if (sib.type !== undefined && sib.type !== ChannelType.GuildText) return false;
+    if (!sib.name.toLowerCase().startsWith(samePrefix)) return false;
+    if ((sib.parentId ?? null) !== expectedParentId) return false;
+    const sibTs = sib.createdTimestamp ?? 0;
+    return sibTs === 0 || Math.abs(candidateTs - sibTs) <= 30_000;
+  });
+
+  if (hasValidSiblingInside) {
+    if (typeof candidate.delete === 'function') {
+      await candidate.delete('Auto-cleanup: tiket duplikat di luar kategori').catch(() => undefined);
+    }
+    gData.activeTickets = gData.activeTickets.filter((t) => t.channelId !== candidate.id);
+    deletedIds.push(candidate.id);
+    saveStore(ctx.getStore());
+    ctx.pushLog('ticket', `Tiket duplikat #${candidate.name} dihapus`, 'Berada di luar kategori tiket');
+  }
+  return deletedIds;
 }
 
 interface ExtractedPricelistInfo {
@@ -478,7 +699,7 @@ async function sendPurchaseLogMessage(params: {
 
   const files: AttachmentBuilder[] = [];
   let imageUrl: string | null = null;
-  const logImgUrl = (process.env.PAYMENT_LOG_IMAGE_URL ?? '').trim() || gData.paymentLogImageUrl;
+  const logImgUrl = gData.paymentLogImageUrl || (process.env.PAYMENT_LOG_IMAGE_URL ?? '').trim();
   if (logImgUrl) {
     const att = await fetchCachedImageAttachment(logImgUrl, `paylog-${guild.id}`, 'payment-log');
     if (att) {
@@ -1032,7 +1253,7 @@ export function resolveInvoiceQrisConfig(params: {
     };
   }
 
-  const storeQrisUrl = (process.env.QRIS_IMAGE_URL ?? '').trim() || gData.qrisImageUrl;
+  const storeQrisUrl = gData.qrisImageUrl || (process.env.QRIS_IMAGE_URL ?? '').trim();
   return {
     url: storeQrisUrl,
     source: 'store',
@@ -1173,7 +1394,7 @@ async function sendOrCreateQrisForChannel(params: {
 
   if (inv) {
     const lastSent = recentQrisSentAt.get(channel.id);
-    if (lastSent && lastSent.invoiceId === inv.id && Date.now() - lastSent.sentAt < 5000) {
+    if (lastSent && lastSent.invoiceId === inv.id && Date.now() - lastSent.sentAt < 8000) {
       return { invoice: inv, deduplicated: true };
     }
   }
@@ -1321,7 +1542,7 @@ async function buildVerifyPanelPayload(
   guild: Guild,
   guildData: GuildViennaData
 ) {
-  const bannerUrl = (process.env.VERIFY_BANNER_URL ?? '').trim() || guildData.verifyBannerUrl;
+  const bannerUrl = guildData.verifyBannerUrl || (process.env.VERIFY_BANNER_URL ?? '').trim();
   const files: AttachmentBuilder[] = [];
   let imageAttachmentUrl: string | null = null;
 
@@ -3851,7 +4072,11 @@ export async function handleButton(
 
   if (interaction.customId.startsWith('role:toggle:')) {
     const roleId = interaction.customId.slice('role:toggle:'.length).trim();
-    const deferred = await deferEphemeralSafe(interaction);
+    const claim = await deferEphemeralClaim(interaction);
+    if (claim === 'claimed_by_other') {
+      return;
+    }
+    const deferred = claim === 'deferred';
     if (!/^\d{17,22}$/.test(roleId) || !interaction.guild) {
       await replyOrEditSafe(
         interaction,
@@ -3929,7 +4154,11 @@ export async function handleButton(
 
     if (existing && existing.leftAt !== null) {
       if (Date.now() - existing.leftAt <= 20 * DAY_MS) {
-        const deferred = await deferEphemeralSafe(interaction);
+        const claim = await deferEphemeralClaim(interaction);
+        if (claim === 'claimed_by_other') {
+          return;
+        }
+        const deferred = claim === 'deferred';
         if (member && verifyRoleId && member.roles && 'add' in member.roles) {
           await member.roles.add(verifyRoleId, 'Restore verifikasi (kembali <=20 hari)');
         }
@@ -3982,10 +4211,11 @@ export async function handleButton(
   const ticketType = parseTicketButtonType(interaction.customId);
   if (ticketType) {
     const ticketLockKey = `${guild.id}:${interaction.user.id}:${ticketType}`;
-    if (ticketCreateInFlight.has(ticketLockKey)) {
+    const lastCreatedAt = recentTicketCreatedAt.get(ticketLockKey) ?? 0;
+    if (ticketCreateInFlight.has(ticketLockKey) || Date.now() - lastCreatedAt < 5_000) {
       await interaction
         .reply({
-          content: 'Tiket Anda sedang dibuat, mohon tunggu sebentar...',
+          content: 'Tiket Anda sedang atau baru saja dibuat, mohon tunggu sebentar...',
           flags: MessageFlags.Ephemeral,
         })
         .catch(() => undefined);
@@ -3993,7 +4223,11 @@ export async function handleButton(
     }
     ticketCreateInFlight.add(ticketLockKey);
     try {
-    const deferred = await deferEphemeralSafe(interaction);
+    const claim = await deferEphemeralClaim(interaction);
+    if (claim === 'claimed_by_other') {
+      return;
+    }
+    const deferred = claim === 'deferred';
     const type: TicketType = ticketType;
 
     const isMemberRestricted =
@@ -4094,6 +4328,37 @@ export async function handleButton(
       });
     }
 
+    const expectedParentExists = Boolean(parentId && guild.channels?.cache?.has?.(parentId));
+    if (expectedParentExists && guild.channels?.cache && typeof guild.channels.cache.values === 'function') {
+      const samePrefix = `${type}-${slug}-`.toLowerCase();
+      const nowTs = Date.now();
+      const existingRecentInCategory = Array.from(guild.channels.cache.values()).find((ch) => {
+        const candidate = ch as unknown as {
+          id?: string;
+          name?: string;
+          type?: number;
+          parentId?: string | null;
+          createdTimestamp?: number;
+        };
+        if (!candidate.id || !candidate.name) return false;
+        if (candidate.type !== ChannelType.GuildText) return false;
+        if ((candidate.parentId ?? null) !== parentId) return false;
+        if (!candidate.name.toLowerCase().startsWith(samePrefix)) return false;
+        return Boolean(candidate.createdTimestamp && nowTs - candidate.createdTimestamp < 15_000);
+      }) as unknown as { id: string } | undefined;
+      if (existingRecentInCategory) {
+        await replyOrEditSafe(
+          interaction,
+          {
+            content: `Tiket Anda sudah dibuat di <#${existingRecentInCategory.id}>.`,
+            flags: MessageFlags.Ephemeral,
+          },
+          deferred
+        );
+        return;
+      }
+    }
+
     let ticketChannel;
     try {
       ticketChannel = await guild.channels.create({
@@ -4103,7 +4368,7 @@ export async function handleButton(
         permissionOverwrites,
       });
     } catch (err) {
-      if (!parentId) throw err;
+      if (!parentId || expectedParentExists) throw err;
       ticketChannel = await guild.channels.create({
         name: chName,
         type: ChannelType.GuildText,
@@ -4111,6 +4376,7 @@ export async function handleButton(
       });
     }
 
+    const actualParentId = (ticketChannel as { parentId?: string | null }).parentId ?? (parentId || null);
     const activeTicketEntry: ActiveTicket = {
       code,
       channelId: ticketChannel.id,
@@ -4125,10 +4391,34 @@ export async function handleButton(
         : {}),
       ...(resolvedSeller.displayName ? { sellerName: resolvedSeller.displayName } : {}),
       ...(resolvedSeller.userId ? { sellerUserId: resolvedSeller.userId } : {}),
+      parentId: actualParentId,
+      inExpectedCategory: !parentId || !expectedParentExists || actualParentId === parentId,
       createdAt: Date.now(),
     };
     gData.activeTickets.push(activeTicketEntry);
+    recentTicketCreatedAt.set(ticketLockKey, Date.now());
+    if (recentTicketCreatedAt.size > 500) {
+      const cutoff = Date.now() - 60_000;
+      for (const [key, ts] of recentTicketCreatedAt.entries()) {
+        if (ts < cutoff) recentTicketCreatedAt.delete(key);
+      }
+    }
     saveStore(store);
+
+    if (expectedParentExists) {
+      void cleanupDuplicateOrphanTicketChannel(
+        guild,
+        gData,
+        {
+          id: ticketChannel.id,
+          name: chName,
+          type: ChannelType.GuildText,
+          parentId: actualParentId,
+          createdTimestamp: (ticketChannel as { createdTimestamp?: number }).createdTimestamp ?? Date.now(),
+        },
+        ctx
+      ).catch(() => undefined);
+    }
 
     const ticketLabel = type === 'purchase' ? 'Purchase' : type === 'report' ? 'Report' : 'Question';
     const ticketEmoji = type === 'purchase' ? '🛒' : type === 'report' ? '❗' : '❔';
@@ -4264,7 +4554,11 @@ export async function handleButton(
       await interaction.reply({ content: 'Channel tiket tidak ditemukan.', flags: MessageFlags.Ephemeral });
       return;
     }
-    const deferred = await deferEphemeralSafe(interaction);
+    const claim = await deferEphemeralClaim(interaction);
+    if (claim === 'claimed_by_other') {
+      return;
+    }
+    const deferred = claim === 'deferred';
     const { invoice: sentInv, deduplicated } = await sendOrCreateQrisForChannel({
       guild,
       store,
@@ -4306,13 +4600,34 @@ export async function handleButton(
       await interaction.reply({ content: 'Hanya Penanggung Jawab produk atau Admin yang dapat menutup tiket ini.', flags: MessageFlags.Ephemeral });
       return;
     }
-    gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
-    saveStore(store);
-    ctx.pushLog('ticket', `Tiket #${code} ditutup`, `Oleh ${interaction.user.tag}`);
-    await interaction.reply('Tiket ditutup dan channel akan dihapus dalam 3 detik...');
-    setTimeout(() => {
-      void interaction.channel?.delete().catch(() => undefined);
-    }, 3000).unref?.();
+    const closeLockKey = `${guild.id}:${interaction.channelId}`;
+    if (ticketCloseInFlight.has(closeLockKey)) {
+      await interaction
+        .reply({ content: 'Tiket sedang ditutup, mohon tunggu sebentar...', flags: MessageFlags.Ephemeral })
+        .catch(() => undefined);
+      return;
+    }
+    ticketCloseInFlight.add(closeLockKey);
+    try {
+      const closeClaim = await deferPublicClaim(interaction);
+      if (closeClaim === 'claimed_by_other') {
+        return;
+      }
+      gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
+      saveStore(store);
+      ctx.pushLog('ticket', `Tiket #${code} ditutup`, `Oleh ${interaction.user.tag}`);
+      const closeMessage = 'Tiket ditutup dan channel akan dihapus dalam 3 detik...';
+      if (closeClaim === 'deferred') {
+        await replyOrEditSafe(interaction, { content: closeMessage }, true);
+      } else {
+        await interaction.reply(closeMessage);
+      }
+      setTimeout(() => {
+        void interaction.channel?.delete().catch(() => undefined);
+      }, 3000).unref?.();
+    } finally {
+      ticketCloseInFlight.delete(closeLockKey);
+    }
     return;
   }
 
@@ -4338,7 +4653,7 @@ export async function handleButton(
       await interaction.reply({ content: 'Data invoice/produk tidak ditemukan.', flags: MessageFlags.Ephemeral });
       return;
     }
-    if (inv.status === 'paid') {
+    if (inv.status === 'paid' || invoiceApproveInFlight.has(inv.id)) {
       await interaction.reply({ content: `Produk **#${inv.ticketCode}** sudah pernah di-ACC sebelumnya.`, flags: MessageFlags.Ephemeral });
       return;
     }
@@ -4347,27 +4662,40 @@ export async function handleButton(
       return;
     }
 
-    const result = await approveInvoicePayment({
-      client,
-      guild,
-      store,
-      gData,
-      channel: interaction.channel as unknown as {
-        id: string;
-        isTextBased: () => boolean;
-        messages?: { fetch: (id: string) => Promise<{ edit: (payload: Record<string, unknown>) => Promise<unknown> }> };
-      } | null,
-      inv,
-      approverId: interaction.user.id,
-      approverTag: interaction.user.tag,
-      isSellerOnly: !isBotAdmin(member, gData),
-      ctx,
-    });
-    await interaction.reply({
-      content: result.content,
-      components: [result.closeRow],
-      allowedMentions: { users: inv.buyerId ? [inv.buyerId] : [], parse: [] },
-    });
+    invoiceApproveInFlight.add(inv.id);
+    try {
+      const accClaim = await deferPublicClaim(interaction);
+      if (accClaim === 'claimed_by_other') {
+        return;
+      }
+      const result = await approveInvoicePayment({
+        client,
+        guild,
+        store,
+        gData,
+        channel: interaction.channel as unknown as {
+          id: string;
+          isTextBased: () => boolean;
+          messages?: { fetch: (id: string) => Promise<{ edit: (payload: Record<string, unknown>) => Promise<unknown> }> };
+        } | null,
+        inv,
+        approverId: interaction.user.id,
+        approverTag: interaction.user.tag,
+        isSellerOnly: !isBotAdmin(member, gData),
+        ctx,
+      });
+      await replyOrEditSafe(
+        interaction,
+        {
+          content: result.content,
+          components: [result.closeRow],
+          allowedMentions: { users: inv.buyerId ? [inv.buyerId] : [], parse: [] },
+        },
+        accClaim === 'deferred'
+      );
+    } finally {
+      invoiceApproveInFlight.delete(inv.id);
+    }
     return;
   }
 
@@ -4714,7 +5042,7 @@ export async function handleModalSubmit(
     };
     saveStore(store);
 
-    const bannerUrl = (process.env.VERIFY_BANNER_URL ?? '').trim() || gData.verifyBannerUrl;
+    const bannerUrl = gData.verifyBannerUrl || (process.env.VERIFY_BANNER_URL ?? '').trim();
     const files: AttachmentBuilder[] = [];
     let bannerAttachmentUrl: string | null = null;
     if (bannerUrl) {
