@@ -540,10 +540,10 @@ export function parseMusicPrefixCommand(
   const trimmed = content.trim();
   if (!trimmed) return null;
 
-  const candidates = Array.from(new Set([configuredPrefix, 'g!', 'G!', 'm!', 'M!'].filter(Boolean)));
+  const candidates = Array.from(new Set([configuredPrefix, 'g!', 'G!'].filter(Boolean)));
   for (const cand of candidates) {
     const lowerCand = cand.toLowerCase();
-    const isShorthand = lowerCand === 'g!' || lowerCand === 'm!';
+    const isShorthand = lowerCand === 'g!';
     const matches = isShorthand ? trimmed.toLowerCase().startsWith(lowerCand) : trimmed.startsWith(cand);
     if (!matches) continue;
     const withoutPrefix = trimmed.slice(cand.length).trim();
@@ -1352,8 +1352,8 @@ async function buildVerifyPanelPayload(
   };
 }
 
-async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: GuildViennaData) {
-  const bannerUrl = (process.env.TICKET_BANNER_URL ?? '').trim() || guildData.ticketBannerUrl;
+export async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: GuildViennaData) {
+  const bannerUrl = guildData.ticketBannerUrl || (process.env.TICKET_BANNER_URL ?? '').trim();
   const files: AttachmentBuilder[] = [];
   let imageAttachmentUrl: string | null = null;
 
@@ -1688,7 +1688,7 @@ async function sendWelcomeForMember(
   }
 
   try {
-    const bgUrl = (process.env.WELCOME_BACKGROUND_URL ?? '').trim() || gData.welcomeBackgroundUrl;
+    const bgUrl = gData.welcomeBackgroundUrl || (process.env.WELCOME_BACKGROUND_URL ?? '').trim();
     const bannerBuf = await renderWelcomeBannerBuffer(member, bgUrl);
     const att = new AttachmentBuilder(bannerBuf, { name: 'welcome.png' });
     const formattedTitle = cleanTitle ? formatBoldWelcomeLines(cleanTitle) : '';
@@ -2215,7 +2215,7 @@ export async function handleMessageCreate(
     return;
   }
 
-  // 4. Custom Prefix Commands & Auto-Responder (plus g! / m! shorthand for music commands like g!play <link>)
+  // 4. Custom Prefix Commands & Auto-Responder (plus g! shorthand for music commands like g!play <link>)
   const prefix = store.settings.prefix;
   const musicPrefixCmd = parseMusicPrefixCommand(content, prefix);
   if (musicPrefixCmd) {
@@ -2267,6 +2267,8 @@ export async function handleMessageCreate(
       return;
     }
 
+    const isBotInVoiceViaGateway = Boolean(message.guild.members?.me?.voice?.channelId);
+
     if (trigger === 'leave' || trigger === 'dc' || trigger === 'disconnect') {
       const left = leaveGuildVoice(message.guild.id, { manual: true });
       const target = ensureGuildData(store, message.guild.id);
@@ -2274,6 +2276,7 @@ export async function handleMessageCreate(
         target.music247.enabled = false;
         saveStore(store);
       }
+      if (!left && isBotInVoiceViaGateway) return;
       await message
         .reply(left ? '👋 Bot keluar dari voice channel & pemutaran dihentikan.' : 'Bot sedang tidak di voice channel.')
         .catch(() => undefined);
@@ -2345,30 +2348,37 @@ export async function handleMessageCreate(
 
     if (trigger === 'skip' || trigger === 's') {
       const r = controlMusic(message.guild.id, 'skip');
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
     if (trigger === 'pause') {
       const r = controlMusic(message.guild.id, 'pause');
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
     if (trigger === 'resume') {
       const r = controlMusic(message.guild.id, 'resume');
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
     if (trigger === 'stop') {
       const r = controlMusic(message.guild.id, 'stop');
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
     if (trigger === 'queue' || trigger === 'q') {
-      await message.reply({ embeds: [buildQueueEmbed(getMusicSnapshot(message.guild.id))] }).catch(() => undefined);
+      const snap = getMusicSnapshot(message.guild.id);
+      if (!snap.connected && isBotInVoiceViaGateway) return;
+      await message.reply({ embeds: [buildQueueEmbed(snap)] }).catch(() => undefined);
       return;
     }
     if (trigger === 'np' || trigger === 'nowplaying') {
       const snap = getMusicSnapshot(message.guild.id);
+      if (!snap.connected && isBotInVoiceViaGateway) return;
       await message
         .reply({ embeds: [buildNowPlayingEmbed(snap)], components: snap.connected ? buildMusicControlRows(snap) : [] })
         .catch(() => undefined);
@@ -2376,6 +2386,7 @@ export async function handleMessageCreate(
     }
     if (trigger === 'vol' || trigger === 'volume') {
       const r = controlMusic(message.guild.id, 'volume', Number(musicArg));
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
@@ -2386,11 +2397,13 @@ export async function handleMessageCreate(
         'loop',
         mode === 'off' || mode === 'track' || mode === 'queue' ? mode : undefined
       );
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
     if (trigger === 'shuffle') {
       const r = controlMusic(message.guild.id, 'shuffle');
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
@@ -2401,6 +2414,7 @@ export async function handleMessageCreate(
         'autoplay',
         mode === 'on' || mode === 'off' ? mode : undefined
       );
+      if (!r.ok && isBotInVoiceViaGateway) return;
       await message.reply(r.message).catch(() => undefined);
       return;
     }
@@ -2587,7 +2601,7 @@ export async function handleSlashCommand(
         { name: 'Utilitas', value: '`/ping`, `/help`, `/serverinfo`, `/userinfo`, `/poll`, `/say`' },
         { name: 'Panel & Setup', value: '`/set welcome`, `/set ticket`, `/set verify`, `/set order`, `/panel verif`, `/reset verif`, `/inviter`' },
         { name: 'Store & Pengumuman', value: '`/pricelist`, `/announcement`, `/edit-pesan`, `/qrist`, `/acc payment`' },
-        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`, `/autoplay`, `/247` (bisa juga pakai `g!play <link>`, `g!skip`, `m!p <link>`, atau `g!247 on`)' },
+        { name: 'Musik & Voice', value: '`/join`, `/leave`, `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/nowplaying`, `/volume`, `/loop`, `/shuffle`, `/autoplay`, `/247` (bisa juga pakai `g!play <link>`, `g!skip`, atau `g!247 on`)' },
         { name: 'Moderasi & AutoMod', value: '`/warn`, `/warnings`, `/clear-warnings`, `/timeout`, `/untimeout`, `/kick`, `/ban`, `/unban`, `/modlogs`, `/case`, `/set-modlog`, `/set-modrole`, `/mod-config`, `/set-punishment`, `/hapus chat`' }
       );
     await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -3833,6 +3847,77 @@ export async function handleButton(
       });
       return;
     }
+  }
+
+  if (interaction.customId.startsWith('role:toggle:')) {
+    const roleId = interaction.customId.slice('role:toggle:'.length).trim();
+    const deferred = await deferEphemeralSafe(interaction);
+    if (!/^\d{17,22}$/.test(roleId) || !interaction.guild) {
+      await replyOrEditSafe(
+        interaction,
+        { content: 'Role tidak valid.', flags: MessageFlags.Ephemeral },
+        deferred
+      );
+      return;
+    }
+    const targetMember =
+      member ?? (await interaction.guild.members.fetch(interaction.user.id).catch(() => null));
+    const role =
+      interaction.guild.roles.cache.get(roleId) ??
+      (await interaction.guild.roles.fetch(roleId).catch(() => null));
+    if (!targetMember || !role || role.id === interaction.guild.id || role.managed) {
+      await replyOrEditSafe(
+        interaction,
+        { content: 'Role ini tidak ditemukan atau tidak dapat diberikan secara otomatis.', flags: MessageFlags.Ephemeral },
+        deferred
+      );
+      return;
+    }
+    const botMember = interaction.guild.members.me;
+    if (
+      botMember &&
+      (!botMember.permissions.has(PermissionFlagsBits.ManageRoles) ||
+        botMember.roles.highest.position <= role.position)
+    ) {
+      await replyOrEditSafe(
+        interaction,
+        {
+          content: `Bot belum punya izin **Manage Roles** atau posisi role bot berada di bawah **@${role.name}**.`,
+          flags: MessageFlags.Ephemeral,
+        },
+        deferred
+      );
+      return;
+    }
+    try {
+      const hasRole =
+        targetMember.roles && 'cache' in targetMember.roles
+          ? targetMember.roles.cache.has(role.id)
+          : false;
+      if (hasRole) {
+        await targetMember.roles.remove(role.id, 'Self-role button toggle');
+        await replyOrEditSafe(
+          interaction,
+          { content: `Role **@${role.name}** berhasil dilepas.`, flags: MessageFlags.Ephemeral },
+          deferred
+        );
+      } else {
+        await targetMember.roles.add(role.id, 'Self-role button toggle');
+        await replyOrEditSafe(
+          interaction,
+          { content: `✅ Role **@${role.name}** berhasil diberikan!`, flags: MessageFlags.Ephemeral },
+          deferred
+        );
+      }
+      ctx.pushLog('system', `Self-role toggle @${role.name}`, `Oleh ${interaction.user.tag} di ${interaction.guild.name}`);
+    } catch {
+      await replyOrEditSafe(
+        interaction,
+        { content: `Gagal mengubah role **@${role.name}**. Pastikan izin Manage Roles aktif.`, flags: MessageFlags.Ephemeral },
+        deferred
+      );
+    }
+    return;
   }
 
   if (interaction.customId === 'vienna_verify_open' || interaction.customId.startsWith('verify:')) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   ArrowDownToLine,
@@ -6,6 +6,8 @@ import {
   ArrowUpFromLine,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   RefreshCw,
   Rocket,
@@ -24,16 +26,24 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
   const [deployHookUrl, setDeployHookUrl] = useState('');
   const [autoSyncOnChange, setAutoSyncOnChange] = useState(true);
   const [customSecret, setCustomSecret] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
+  const [showDeployHook, setShowDeployHook] = useState(false);
   const [generatedSecretOnce, setGeneratedSecretOnce] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
     if (!bridgeStatus) return;
-    setEnabled(bridgeStatus.enabled);
-    setVercelAppUrl(bridgeStatus.vercelAppUrl ?? '');
-    setAutoSyncOnChange(bridgeStatus.autoSyncOnChange);
+    if (!hydratedRef.current || !dirtyRef.current) {
+      hydratedRef.current = true;
+      setEnabled(bridgeStatus.enabled);
+      setVercelAppUrl(bridgeStatus.vercelAppUrl ?? '');
+      setAutoSyncOnChange(bridgeStatus.autoSyncOnChange);
+    }
   }, [bridgeStatus]);
 
   async function handleCopy(label: string, value: string) {
@@ -72,9 +82,23 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
         setFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan konfigurasi bridge Vercel.' });
         return;
       }
+      const updatedSecret = Boolean(customSecret.trim());
+      if (data.bridgeStatus) {
+        const nextStatus = data.bridgeStatus as VercelBridgeStatus;
+        setEnabled(nextStatus.enabled);
+        setVercelAppUrl(nextStatus.vercelAppUrl ?? '');
+        setAutoSyncOnChange(nextStatus.autoSyncOnChange);
+      }
+      dirtyRef.current = false;
+      setIsDirty(false);
       setCustomSecret('');
       setDeployHookUrl('');
-      setFeedback({ type: 'ok', text: 'Konfigurasi koneksi 2 arah AI Studio ↔ Vercel disimpan.' });
+      setFeedback({
+        type: 'ok',
+        text: updatedSecret
+          ? `Konfigurasi & Sync Secret baru (${data.bridgeStatus?.syncSecretHint ?? 'aktif'}) berhasil disimpan.`
+          : 'Konfigurasi koneksi 2 arah AI Studio ↔ Vercel disimpan.',
+      });
       await onRefresh();
     } catch {
       setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -165,7 +189,11 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
               <input
                 type="checkbox"
                 checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
+                onChange={(e) => {
+                  dirtyRef.current = true;
+                  setIsDirty(true);
+                  setEnabled(e.target.checked);
+                }}
                 className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
               />
             </label>
@@ -177,8 +205,12 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
               <input
                 type="url"
                 value={vercelAppUrl}
-                onChange={(e) => setVercelAppUrl(e.target.value)}
-                placeholder="https://nama-project-vienna.vercel.app"
+                onChange={(e) => {
+                  dirtyRef.current = true;
+                  setIsDirty(true);
+                  setVercelAppUrl(e.target.value);
+                }}
+                placeholder="https://dashboard-linux-guard.vercel.app"
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -194,13 +226,27 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
                   </span>
                 )}
               </div>
-              <input
-                type="password"
-                value={deployHookUrl}
-                onChange={(e) => setDeployHookUrl(e.target.value)}
-                placeholder="https://api.vercel.com/v1/integrations/deploy/... (kosongkan jika tidak mengubah)"
-                className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="relative mt-1.5">
+                <input
+                  type={showDeployHook ? 'text' : 'password'}
+                  value={deployHookUrl}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setIsDirty(true);
+                    setDeployHookUrl(e.target.value);
+                  }}
+                  placeholder="https://api.vercel.com/v1/integrations/deploy/... (kosongkan jika tidak mengubah)"
+                  className="w-full rounded-lg border border-slate-800 bg-slate-950 py-2 pl-3 pr-9 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowDeployHook((v) => !v)}
+                  aria-label={showDeployHook ? 'Sembunyikan Deploy Hook' : 'Tampilkan Deploy Hook'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  {showDeployHook ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -218,17 +264,36 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
                   {busyAction === 'rotate' ? 'Membuat...' : 'Buat / Putar Secret'}
                 </button>
               </div>
-              <input
-                type="password"
-                value={customSecret}
-                onChange={(e) => setCustomSecret(e.target.value)}
-                placeholder={
-                  bridgeStatus?.hasSyncSecret
-                    ? `Secret aktif (${bridgeStatus.syncSecretHint}) — isi hanya jika ingin mengganti manual`
-                    : 'Minimal 16 karakter atau klik Buat / Putar Secret'
-                }
-                className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="relative mt-1.5">
+                <input
+                  type={showSecret ? 'text' : 'password'}
+                  value={customSecret}
+                  onChange={(e) => {
+                    dirtyRef.current = true;
+                    setIsDirty(true);
+                    setCustomSecret(e.target.value);
+                  }}
+                  placeholder={
+                    bridgeStatus?.hasSyncSecret
+                      ? `Secret aktif (${bridgeStatus.syncSecretHint}) — isi hanya jika ingin mengganti manual`
+                      : 'Minimal 16 karakter atau klik Buat / Putar Secret'
+                  }
+                  className="w-full rounded-lg border border-slate-800 bg-slate-950 py-2 pl-3 pr-9 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((v) => !v)}
+                  aria-label={showSecret ? 'Sembunyikan Secret' : 'Tampilkan Secret'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  {showSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              {isDirty && (
+                <p className="mt-1 text-[11px] text-amber-300">
+                  Ada perubahan belum disimpan — klik Simpan Konfigurasi untuk menerapkan.
+                </p>
+              )}
             </div>
 
             {generatedSecretOnce && (
@@ -260,7 +325,11 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
               <input
                 type="checkbox"
                 checked={autoSyncOnChange}
-                onChange={(e) => setAutoSyncOnChange(e.target.checked)}
+                onChange={(e) => {
+                  dirtyRef.current = true;
+                  setIsDirty(true);
+                  setAutoSyncOnChange(e.target.checked);
+                }}
                 className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-indigo-500"
               />
             </label>

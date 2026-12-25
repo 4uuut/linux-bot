@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Save } from 'lucide-react';
 import { UpdateBundlePanel } from './UpdateBundlePanel';
@@ -15,10 +15,21 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
   const [form, setForm] = useState<BotSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const dirtyRef = useRef(false);
+  const lastSyncedRef = useRef<string>(JSON.stringify(settings));
 
   useEffect(() => {
-    setForm(settings);
+    const incomingJson = JSON.stringify(settings);
+    if (!dirtyRef.current && incomingJson !== lastSyncedRef.current) {
+      lastSyncedRef.current = incomingJson;
+      setForm(settings);
+    }
   }, [settings]);
+
+  function updateForm(next: BotSettings) {
+    dirtyRef.current = true;
+    setForm(next);
+  }
 
   const channelOptions = status.guilds.flatMap((g) =>
     g.channels
@@ -44,6 +55,10 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
         setFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan pengaturan.' });
         return;
       }
+      const savedSettings = (data.settings ?? form) as BotSettings;
+      dirtyRef.current = false;
+      lastSyncedRef.current = JSON.stringify(savedSettings);
+      setForm(savedSettings);
       setFeedback({
         type: 'ok',
         text: 'Pengaturan disimpan dan langsung diterapkan ke bot.',
@@ -108,7 +123,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
                 required
                 maxLength={5}
                 value={form.prefix}
-                onChange={(e) => setForm({ ...form, prefix: e.target.value })}
+                onChange={(e) => updateForm({ ...form, prefix: e.target.value })}
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 font-mono text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -122,7 +137,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
                 required
                 maxLength={80}
                 value={form.storeName}
-                onChange={(e) => setForm({ ...form, storeName: e.target.value })}
+                onChange={(e) => updateForm({ ...form, storeName: e.target.value })}
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -136,7 +151,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               <select
                 value={form.presenceStatus}
                 onChange={(e) =>
-                  setForm({ ...form, presenceStatus: e.target.value as PresenceStatus })
+                  updateForm({ ...form, presenceStatus: e.target.value as PresenceStatus })
                 }
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
               >
@@ -153,7 +168,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               <select
                 value={form.activityType}
                 onChange={(e) =>
-                  setForm({ ...form, activityType: e.target.value as ActivityKind })
+                  updateForm({ ...form, activityType: e.target.value as ActivityKind })
                 }
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
               >
@@ -173,7 +188,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               type="text"
               maxLength={80}
               value={form.activityText}
-              onChange={(e) => setForm({ ...form, activityText: e.target.value })}
+              onChange={(e) => updateForm({ ...form, activityText: e.target.value })}
               placeholder="Linux Store 24/7"
               className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
@@ -184,7 +199,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               type="checkbox"
               checked={form.autoKeepAlivePing}
               onChange={(e) =>
-                setForm({ ...form, autoKeepAlivePing: e.target.checked })
+                updateForm({ ...form, autoKeepAlivePing: e.target.checked })
               }
               className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600"
             />
@@ -212,7 +227,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               type="checkbox"
               checked={form.welcomeEnabled}
               onChange={(e) =>
-                setForm({ ...form, welcomeEnabled: e.target.checked })
+                updateForm({ ...form, welcomeEnabled: e.target.checked })
               }
               className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600"
             />
@@ -227,7 +242,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               <select
                 value={form.welcomeChannelId}
                 onChange={(e) =>
-                  setForm({ ...form, welcomeChannelId: e.target.value })
+                  updateForm({ ...form, welcomeChannelId: e.target.value })
                 }
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
               >
@@ -243,7 +258,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
                 type="text"
                 value={form.welcomeChannelId}
                 onChange={(e) =>
-                  setForm({ ...form, welcomeChannelId: e.target.value })
+                  updateForm({ ...form, welcomeChannelId: e.target.value })
                 }
                 placeholder="Channel ID (opsional)"
                 className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
@@ -259,7 +274,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               type="text"
               value={form.paymentLogTitleTemplate}
               onChange={(e) =>
-                setForm({ ...form, paymentLogTitleTemplate: e.target.value })
+                updateForm({ ...form, paymentLogTitleTemplate: e.target.value })
               }
               className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
@@ -273,7 +288,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               rows={3}
               value={form.paymentLogBodyTemplate}
               onChange={(e) =>
-                setForm({ ...form, paymentLogBodyTemplate: e.target.value })
+                updateForm({ ...form, paymentLogBodyTemplate: e.target.value })
               }
               className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             />
@@ -287,7 +302,7 @@ export function SettingsTab({ settings, status, onRefresh }: SettingsTabProps) {
               type="text"
               value={form.paymentLogFooterTemplate}
               onChange={(e) =>
-                setForm({ ...form, paymentLogFooterTemplate: e.target.value })
+                updateForm({ ...form, paymentLogFooterTemplate: e.target.value })
               }
               className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
             />

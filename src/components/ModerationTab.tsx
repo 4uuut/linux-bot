@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Save, ShieldCheck } from 'lucide-react';
 import type {
   AutoModConfig,
@@ -61,6 +61,9 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  const hydratedGuildRef = useRef<string>('');
+  const dirtyDomainsRef = useRef<boolean>(false);
+
   useEffect(() => {
     if (!selectedGuildId && guildData?.guildId) {
       setSelectedGuildId(guildData.guildId);
@@ -68,19 +71,28 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
   }, [guildData?.guildId, selectedGuildId]);
 
   useEffect(() => {
-    if (!selectedGuildId || selectedGuildId === guildData?.guildId) {
+    if (!selectedGuildId) return;
+    if (selectedGuildId === guildData?.guildId && guildData) {
       setActiveGuildData(guildData);
-      setAutoMod(guildData?.autoMod ?? null);
-      setAllowedText((guildData?.autoMod.allowedDomains ?? []).join('\n'));
-      setBlockedText((guildData?.autoMod.blockedDomains ?? []).join('\n'));
+      if (hydratedGuildRef.current !== selectedGuildId || !dirtyDomainsRef.current) {
+        hydratedGuildRef.current = selectedGuildId;
+        setAutoMod(guildData.autoMod);
+        if (!dirtyDomainsRef.current) {
+          setAllowedText((guildData.autoMod.allowedDomains ?? []).join('\n'));
+          setBlockedText((guildData.autoMod.blockedDomains ?? []).join('\n'));
+        }
+      }
       return;
     }
+    if (hydratedGuildRef.current === selectedGuildId) return;
     let cancelled = false;
     void fetch(`/api/bot/status?guildId=${encodeURIComponent(selectedGuildId)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((payload) => {
         if (cancelled || !payload?.guildData) return;
         const next: GuildViennaData = payload.guildData;
+        hydratedGuildRef.current = selectedGuildId;
+        dirtyDomainsRef.current = false;
         setActiveGuildData(next);
         setAutoMod(next.autoMod);
         setAllowedText((next.autoMod.allowedDomains ?? []).join('\n'));
@@ -109,6 +121,7 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
       });
       if (res.ok) {
         const result = await res.json();
+        dirtyDomainsRef.current = false;
         setAutoMod(result.autoMod);
         setAllowedText((result.autoMod.allowedDomains ?? []).join('\n'));
         setBlockedText((result.autoMod.blockedDomains ?? []).join('\n'));
@@ -187,7 +200,10 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
                 <input
                   type="checkbox"
                   checked={autoMod.autoEscalate}
-                  onChange={(e) => setAutoMod({ ...autoMod, autoEscalate: e.target.checked })}
+                  onChange={(e) => {
+                    dirtyDomainsRef.current = true;
+                    setAutoMod({ ...autoMod, autoEscalate: e.target.checked });
+                  }}
                   className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-emerald-500"
                 />
                 {autoMod.autoEscalate ? 'Aktif' : 'Nonaktif'}
@@ -205,9 +221,10 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
                       <input
                         type="checkbox"
                         checked={autoMod[rule.key]}
-                        onChange={(e) =>
-                          setAutoMod({ ...autoMod, [rule.key]: e.target.checked })
-                        }
+                        onChange={(e) => {
+                          dirtyDomainsRef.current = true;
+                          setAutoMod({ ...autoMod, [rule.key]: e.target.checked });
+                        }}
                         className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-600"
                       />
                       {rule.title}
@@ -217,15 +234,16 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
 
                   <select
                     value={autoMod.punishments[rule.key]}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      dirtyDomainsRef.current = true;
                       setAutoMod({
                         ...autoMod,
                         punishments: {
                           ...autoMod.punishments,
                           [rule.key]: e.target.value as PunishmentType,
                         },
-                      })
-                    }
+                      });
+                    }}
                     className="shrink-0 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
                   >
                     <option value="warn">Warning</option>
@@ -249,7 +267,10 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
                   id="automod-allow"
                   rows={3}
                   value={allowedText}
-                  onChange={(e) => setAllowedText(e.target.value)}
+                  onChange={(e) => {
+                    dirtyDomainsRef.current = true;
+                    setAllowedText(e.target.value);
+                  }}
                   placeholder={'youtube.com\ntenor.com'}
                   className="mt-2 w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                 />
@@ -266,7 +287,10 @@ export function ModerationTab({ status, guildData, onRefresh }: ModerationTabPro
                   id="automod-block"
                   rows={3}
                   value={blockedText}
-                  onChange={(e) => setBlockedText(e.target.value)}
+                  onChange={(e) => {
+                    dirtyDomainsRef.current = true;
+                    setBlockedText(e.target.value);
+                  }}
                   placeholder={'situs-scam.xyz\nlink-bahaya.click'}
                   className="mt-2 w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                 />

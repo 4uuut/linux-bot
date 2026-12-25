@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { ImagePlus, PackagePlus, Pencil, RotateCcw, Save, Send, Trash2 } from 'lucide-react';
+import { ImagePlus, PackagePlus, Pencil, Plus, RotateCcw, Save, Send, ShieldCheck, Ticket, Trash2, X } from 'lucide-react';
 import type { BotStatusSnapshot, GuildViennaData, ManualProduct } from '../types';
 
 interface ViennaStoreTabProps {
@@ -55,57 +55,331 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   const [uploadingField, setUploadingField] = useState<string | null>(null);
   const [previewVersion, setPreviewVersion] = useState<number>(() => Date.now());
 
-  useEffect(() => {
-    if (!guildData) return;
-    setForm({
-      adminRoleId: guildData.adminRoleId ?? '',
-      orderChannelId: guildData.orderChannelId ?? '',
-      welcomeChannelId: guildData.welcomeChannelId ?? '',
-      inviterChannelId: guildData.inviterChannelId ?? '',
-      verifyChannelId: guildData.verify.channelId ?? '',
-      verifyRoleId: guildData.verify.verifyRoleId ?? '',
-      resetRoleId: guildData.verify.resetRoleId ?? '',
-      ticketPanelChannelId: guildData.ticket.panelChannelId ?? '',
-      purchaseLogChannelId: guildData.ticket.purchaseLogChannelId ?? '',
-      welcomeBackgroundUrl: guildData.welcomeBackgroundUrl ?? '',
-      verifyBannerUrl: guildData.verifyBannerUrl ?? '',
-      ticketBannerUrl: guildData.ticketBannerUrl ?? '',
-      qrisImageUrl: guildData.qrisImageUrl ?? '',
-      paymentLogImageUrl: guildData.paymentLogImageUrl ?? '',
-    });
+  const [selectedGuildId, setSelectedGuildId] = useState<string>(
+    () => status.primaryGuildId || status.guilds[0]?.id || ''
+  );
+  const [activeGuildData, setActiveGuildData] = useState<GuildViennaData | null>(guildData);
+  const [loadingGuildConfig, setLoadingGuildConfig] = useState(false);
+
+  const [rolePanelChannelId, setRolePanelChannelId] = useState('');
+  const [rolePanelTitle, setRolePanelTitle] = useState('Ambil Role Otomatis');
+  const [rolePanelDescription, setRolePanelDescription] = useState(
+    'Klik tombol di bawah untuk mengambil atau melepas role pilihanmu.'
+  );
+  const [rolePanelItems, setRolePanelItems] = useState<Array<{ roleId: string; label: string; emoji: string }>>([
+    { roleId: '', label: '', emoji: '' },
+  ]);
+  const [rolePanelBusy, setRolePanelBusy] = useState(false);
+  const [rolePanelFeedback, setRolePanelFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const DEFAULT_TICKET_TITLE = '୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫';
+  const DEFAULT_TICKET_DESC =
+    '**Silahkan pilih TOMBOL di bawah ini :**\n• 🛒 Buy : Untuk Mengajukan Pembelian\n• ❗ Report : Untuk mengajukan Laporan\n• ❓ Ask : Untuk mengajukan Pertanyaan';
+  const DEFAULT_TICKET_FOOTER = '© Guard Sistem Linux Store — We Appreciate Your Support!';
+
+  const [ticketPanelChannelId, setTicketPanelChannelId] = useState('');
+  const [ticketPanelTitle, setTicketPanelTitle] = useState(DEFAULT_TICKET_TITLE);
+  const [ticketPanelDesc, setTicketPanelDesc] = useState(DEFAULT_TICKET_DESC);
+  const [ticketPanelFooter, setTicketPanelFooter] = useState(DEFAULT_TICKET_FOOTER);
+  const [ticketPanelBannerUrl, setTicketPanelBannerUrl] = useState('');
+  const [ticketPanelBusy, setTicketPanelBusy] = useState(false);
+  const [ticketPanelUploading, setTicketPanelUploading] = useState(false);
+  const [ticketPanelFeedback, setTicketPanelFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [isDirty, setIsDirty] = useState(false);
+
+  const hydratedGuildRef = useRef<string>('');
+  const dirtyRef = useRef(false);
+
+  function buildFormFromGuildData(data: GuildViennaData) {
+    return {
+      adminRoleId: data.adminRoleId ?? '',
+      orderChannelId: data.orderChannelId ?? '',
+      welcomeChannelId: data.welcomeChannelId ?? '',
+      inviterChannelId: data.inviterChannelId ?? '',
+      verifyChannelId: data.verify.channelId ?? '',
+      verifyRoleId: data.verify.verifyRoleId ?? '',
+      resetRoleId: data.verify.resetRoleId ?? '',
+      ticketPanelChannelId: data.ticket.panelChannelId ?? '',
+      purchaseLogChannelId: data.ticket.purchaseLogChannelId ?? '',
+      welcomeBackgroundUrl: data.welcomeBackgroundUrl ?? '',
+      verifyBannerUrl: data.verifyBannerUrl ?? '',
+      ticketBannerUrl: data.ticketBannerUrl ?? '',
+      qrisImageUrl: data.qrisImageUrl ?? '',
+      paymentLogImageUrl: data.paymentLogImageUrl ?? '',
+    };
+  }
+
+  function applyHydratedGuildData(data: GuildViennaData, bumpPreview = true) {
+    hydratedGuildRef.current = data.guildId;
+    dirtyRef.current = false;
+    setIsDirty(false);
+    setActiveGuildData(data);
+    setForm(buildFormFromGuildData(data));
     setProductForm((prev) => ({
       ...prev,
-      channelId: prev.channelId || guildData.orderChannelId || '',
+      channelId: prev.channelId || data.orderChannelId || '',
     }));
-  }, [guildData]);
+    setTicketPanelChannelId(data.ticket.panelChannelId ?? '');
+    setTicketPanelTitle(data.ticket.panelTitle || DEFAULT_TICKET_TITLE);
+    setTicketPanelDesc(data.ticket.panelDescription || DEFAULT_TICKET_DESC);
+    setTicketPanelFooter(data.ticket.panelFooter ?? DEFAULT_TICKET_FOOTER);
+    setTicketPanelBannerUrl(data.ticketBannerUrl ?? '');
+    if (bumpPreview) {
+      setPreviewVersion(Date.now());
+    }
+  }
+
+  function updateFormField(key: keyof typeof form, value: string) {
+    dirtyRef.current = true;
+    setIsDirty(true);
+    setForm((prev) => ({ ...prev, [key]: value }));
+  }
+
+  useEffect(() => {
+    if (!selectedGuildId && (status.primaryGuildId || status.guilds[0]?.id)) {
+      setSelectedGuildId(status.primaryGuildId || status.guilds[0].id);
+    } else if (
+      selectedGuildId &&
+      status.guilds.length > 0 &&
+      !status.guilds.some((g) => g.id === selectedGuildId)
+    ) {
+      setSelectedGuildId(status.primaryGuildId || status.guilds[0].id);
+    }
+  }, [selectedGuildId, status.guilds, status.primaryGuildId]);
+
+  useEffect(() => {
+    if (!selectedGuildId) return;
+    if (selectedGuildId === guildData?.guildId && guildData) {
+      setActiveGuildData(guildData);
+      if (hydratedGuildRef.current !== selectedGuildId) {
+        applyHydratedGuildData(guildData, true);
+      }
+      return;
+    }
+    if (hydratedGuildRef.current === selectedGuildId) {
+      return;
+    }
+    let cancelled = false;
+    setLoadingGuildConfig(true);
+    fetch(`/api/bot/guild-config?guildId=${encodeURIComponent(selectedGuildId)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.guildData) {
+          applyHydratedGuildData(data.guildData as GuildViennaData, true);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingGuildConfig(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGuildId, guildData]);
 
   const primaryGuild =
-    status.guilds.find((g) => g.id === status.primaryGuildId) ?? status.guilds[0] ?? null;
+    status.guilds.find((g) => g.id === selectedGuildId) ??
+    status.guilds.find((g) => g.id === status.primaryGuildId) ??
+    status.guilds[0] ??
+    null;
   const textChannels = primaryGuild?.channels.filter((c) => c.type === 'text') ?? [];
   const roles = primaryGuild?.roles ?? [];
+
+  function resolveSelectValue(value: string, allowedIds: Set<string>, hasList: boolean): string {
+    if (!value) return '';
+    if (!hasList) return value;
+    return allowedIds.has(value) ? value : '';
+  }
+
+  const roleIdSet = new Set(roles.map((r) => r.id));
+  const textChannelIdSet = new Set(textChannels.map((c) => c.id));
+
+  useEffect(() => {
+    if (textChannels.length > 0 && !textChannels.some((c) => c.id === rolePanelChannelId)) {
+      setRolePanelChannelId(textChannels[0].id);
+    }
+  }, [rolePanelChannelId, textChannels]);
+
+  useEffect(() => {
+    if (textChannels.length > 0 && !textChannels.some((c) => c.id === ticketPanelChannelId)) {
+      setTicketPanelChannelId(textChannels[0].id);
+    }
+  }, [ticketPanelChannelId, textChannels]);
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     setFeedback(null);
     setSaving(true);
+    const hasRoles = roles.length > 0;
+    const hasChannels = textChannels.length > 0;
+    const cleanPayload = {
+      ...form,
+      guildId: primaryGuild?.id || selectedGuildId,
+      adminRoleId: resolveSelectValue(form.adminRoleId, roleIdSet, hasRoles),
+      verifyRoleId: resolveSelectValue(form.verifyRoleId, roleIdSet, hasRoles),
+      resetRoleId: resolveSelectValue(form.resetRoleId, roleIdSet, hasRoles),
+      orderChannelId: resolveSelectValue(form.orderChannelId, textChannelIdSet, hasChannels),
+      welcomeChannelId: resolveSelectValue(form.welcomeChannelId, textChannelIdSet, hasChannels),
+      inviterChannelId: resolveSelectValue(form.inviterChannelId, textChannelIdSet, hasChannels),
+      verifyChannelId: resolveSelectValue(form.verifyChannelId, textChannelIdSet, hasChannels),
+      ticketPanelChannelId: resolveSelectValue(form.ticketPanelChannelId, textChannelIdSet, hasChannels),
+      purchaseLogChannelId: resolveSelectValue(form.purchaseLogChannelId, textChannelIdSet, hasChannels),
+    };
     try {
       const res = await fetch('/api/bot/vienna-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
+        body: JSON.stringify(cleanPayload),
       });
       const data = await res.json();
       if (!res.ok) {
         setFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan konfigurasi.' });
         return;
       }
-      setFeedback({ type: 'ok', text: 'Konfigurasi channel, role, dan aset gambar Vienna disimpan.' });
-      setPreviewVersion(Date.now());
+      if (data.guildData) {
+        applyHydratedGuildData(data.guildData as GuildViennaData, true);
+      } else {
+        dirtyRef.current = false;
+        setIsDirty(false);
+        setPreviewVersion(Date.now());
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Konfigurasi channel, role, dan aset gambar disimpan untuk ${primaryGuild?.name ?? 'server terpilih'}.`,
+      });
       await onRefresh();
     } catch {
       setFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleSendRolePanel(e: FormEvent) {
+    e.preventDefault();
+    setRolePanelFeedback(null);
+    const chosen = rolePanelItems.filter((item) => item.roleId);
+    if (!rolePanelChannelId || chosen.length === 0) {
+      setRolePanelFeedback({ type: 'err', text: 'Pilih channel tujuan dan minimal 1 role.' });
+      return;
+    }
+    setRolePanelBusy(true);
+    try {
+      const res = await fetch('/api/bot/role-panel/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guildId: primaryGuild?.id || selectedGuildId,
+          channelId: rolePanelChannelId,
+          title: rolePanelTitle,
+          description: rolePanelDescription,
+          roles: chosen,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRolePanelFeedback({ type: 'err', text: data.error ?? 'Gagal mengirim panel role.' });
+        return;
+      }
+      setRolePanelFeedback({
+        type: 'ok',
+        text: `Panel ambil role (${data.count} tombol) berhasil dikirim ke #${textChannels.find((c) => c.id === rolePanelChannelId)?.name ?? 'channel'}.`,
+      });
+      await onRefresh();
+    } catch {
+      setRolePanelFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setRolePanelBusy(false);
+    }
+  }
+
+  async function handleTicketBannerUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 6 * 1024 * 1024) {
+      setTicketPanelFeedback({ type: 'err', text: 'Ukuran file banner maksimal 6 MB.' });
+      return;
+    }
+    setTicketPanelUploading(true);
+    setTicketPanelFeedback(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/bot/upload-asset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guildId: primaryGuild?.id || selectedGuildId,
+          field: 'ticketBannerUrl',
+          fileName: file.name,
+          dataUrl,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTicketPanelFeedback({ type: 'err', text: data.error ?? 'Gagal mengunggah banner ticket.' });
+        return;
+      }
+      setTicketPanelBannerUrl(data.url);
+      setForm((prev) => ({ ...prev, ticketBannerUrl: data.url }));
+      setTicketPanelFeedback({ type: 'ok', text: `Banner ticket berhasil diunggah (${file.name}).` });
+    } catch {
+      setTicketPanelFeedback({ type: 'err', text: 'Gagal mengunggah banner ticket.' });
+    } finally {
+      setTicketPanelUploading(false);
+    }
+  }
+
+  async function handleSendTicketPanel(e: FormEvent) {
+    e.preventDefault();
+    setTicketPanelFeedback(null);
+    if (!ticketPanelChannelId) {
+      setTicketPanelFeedback({ type: 'err', text: 'Pilih channel tujuan panel ticket terlebih dahulu.' });
+      return;
+    }
+    setTicketPanelBusy(true);
+    try {
+      const res = await fetch('/api/bot/ticket-panel/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guildId: primaryGuild?.id || selectedGuildId,
+          channelId: ticketPanelChannelId,
+          title: ticketPanelTitle,
+          description: ticketPanelDesc,
+          footer: ticketPanelFooter,
+          bannerUrl: ticketPanelBannerUrl,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTicketPanelFeedback({ type: 'err', text: data.error ?? 'Gagal mengirim panel Ticket Center.' });
+        return;
+      }
+      if (data.guildData) {
+        setActiveGuildData(data.guildData as GuildViennaData);
+        setForm((prev) => ({
+          ...prev,
+          ticketPanelChannelId: ticketPanelChannelId,
+          ticketBannerUrl: ticketPanelBannerUrl,
+        }));
+      }
+      const chName = textChannels.find((c) => c.id === ticketPanelChannelId)?.name ?? 'channel';
+      setTicketPanelFeedback({
+        type: 'ok',
+        text: `Panel Ticket Center berhasil dikirim ke #${chName}!`,
+      });
+      await onRefresh();
+    } catch {
+      setTicketPanelFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setTicketPanelBusy(false);
     }
   }
 
@@ -151,7 +425,12 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       const res = await fetch('/api/bot/upload-asset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ field, fileName: file.name, dataUrl }),
+        body: JSON.stringify({
+          guildId: primaryGuild?.id || selectedGuildId,
+          field,
+          fileName: file.name,
+          dataUrl,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -172,7 +451,15 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         setProductFeedback({ type: 'ok', text: `QRIS penanggung jawab berhasil diunggah (${file.name}). Jangan lupa klik Simpan/Perbarui.` });
       } else {
         setForm((prev) => ({ ...prev, [field]: data.url }));
-        setFeedback({ type: 'ok', text: `Gambar berhasil diunggah & aktif permanen (${file.name}).` });
+        if (data.guildData) {
+          setActiveGuildData((prev) => (prev ? { ...prev, [field]: data.url } : (data.guildData as GuildViennaData)));
+        }
+        setFeedback({
+          type: 'ok',
+          text: dirtyRef.current
+            ? `Gambar berhasil diunggah (${file.name}). Jangan lupa klik Simpan Pemetaan untuk menyimpan pilihan role/channel.`
+            : `Gambar berhasil diunggah & aktif permanen (${file.name}).`,
+        });
         if (field === 'welcomeBackgroundUrl') {
           setPreviewVersion(Date.now());
         }
@@ -197,15 +484,23 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       const res = await fetch('/api/bot/vienna-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...form, welcomeBackgroundUrl: '' }),
+        body: JSON.stringify({
+          ...form,
+          guildId: primaryGuild?.id || selectedGuildId,
+          welcomeBackgroundUrl: '',
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
         setFeedback({ type: 'err', text: data.error ?? 'Gagal mereset latar welcome.' });
         return;
       }
-      setForm((prev) => ({ ...prev, welcomeBackgroundUrl: '' }));
-      setPreviewVersion(Date.now());
+      if (data.guildData) {
+        applyHydratedGuildData(data.guildData as GuildViennaData, true);
+      } else {
+        setForm((prev) => ({ ...prev, welcomeBackgroundUrl: '' }));
+        setPreviewVersion(Date.now());
+      }
       setFeedback({ type: 'ok', text: 'Latar welcome direset ke taman bunga bawaan bot.' });
       await onRefresh();
     } catch {
@@ -216,13 +511,14 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   }
 
   function renderChannelField(label: string, key: keyof typeof form) {
+    const selectedValue = resolveSelectValue(form[key], textChannelIdSet, textChannels.length > 0);
     return (
       <div>
         <label className="block text-xs font-medium text-slate-300">{label}</label>
         {textChannels.length > 0 ? (
           <select
-            value={form[key]}
-            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            value={selectedValue}
+            onChange={(e) => updateFormField(key, e.target.value)}
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">Belum dipilih</option>
@@ -236,7 +532,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
           <input
             type="text"
             value={form[key]}
-            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            onChange={(e) => updateFormField(key, e.target.value)}
             placeholder="Discord Channel ID (18–19 digit)"
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
           />
@@ -246,13 +542,14 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   }
 
   function renderRoleField(label: string, key: keyof typeof form) {
+    const selectedValue = resolveSelectValue(form[key], roleIdSet, roles.length > 0);
     return (
       <div>
         <label className="block text-xs font-medium text-slate-300">{label}</label>
         {roles.length > 0 ? (
           <select
-            value={form[key]}
-            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            value={selectedValue}
+            onChange={(e) => updateFormField(key, e.target.value)}
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">Belum dipilih</option>
@@ -266,7 +563,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
           <input
             type="text"
             value={form[key]}
-            onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+            onChange={(e) => updateFormField(key, e.target.value)}
             placeholder="Discord Role ID (18–19 digit)"
             className="mt-1.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
           />
@@ -275,9 +572,9 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     );
   }
 
-  const invoices = guildData?.invoices ?? [];
-  const activeTickets = guildData?.activeTickets ?? [];
-  const products = guildData?.products ?? [];
+  const activeTickets = activeGuildData?.activeTickets ?? guildData?.activeTickets ?? [];
+  const products = activeGuildData?.products ?? guildData?.products ?? [];
+  const invoices = activeGuildData?.invoices ?? guildData?.invoices ?? [];
 
   function resetProductForm() {
     setEditingProductId(null);
@@ -285,7 +582,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       name: '',
       code: '',
       price: '',
-      channelId: guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
+      channelId: activeGuildData?.orderChannelId ?? guildData?.orderChannelId ?? textChannels[0]?.id ?? '',
       sellerName: '',
       sellerQrisUrl: '',
       imageUrl: '',
@@ -301,7 +598,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       name: p.name,
       code: p.code,
       price: String(p.price),
-      channelId: p.channelId || guildData?.orderChannelId || '',
+      channelId: p.channelId || activeGuildData?.orderChannelId || guildData?.orderChannelId || '',
       sellerName: p.sellerName ?? '',
       sellerQrisUrl: p.sellerQrisUrl ?? '',
       imageUrl: p.imageUrl ?? '',
@@ -417,19 +714,48 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-7">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-base font-semibold text-slate-100">
-              Pemetaan Channel, Role &amp; Aset Vienna
-            </h2>
-            {guildData && (
-              <span className="font-mono text-xs text-slate-400">
-                Guild {guildData.guildId} · App {guildData.applicationId}
-              </span>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                Pemetaan Channel, Role &amp; Aset Server
+              </h2>
+              <p className="mt-1 text-sm text-slate-400">
+                Pilih server untuk mendeteksi otomatis channel, role (Admin/Verify/Reset), dan aset banner/QRIS milik server tersebut.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {status.guilds.length > 0 && (
+                <select
+                  aria-label="Pilih Server Discord"
+                  value={primaryGuild?.id ?? selectedGuildId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    hydratedGuildRef.current = '';
+                    dirtyRef.current = false;
+                    setIsDirty(false);
+                    setFeedback(null);
+                    setSelectedGuildId(nextId);
+                    setRolePanelItems([{ roleId: '', label: '', emoji: '' }]);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  {status.guilds.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({g.id})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {activeGuildData && (
+                <span className="font-mono text-[11px] text-slate-500">
+                  App {activeGuildData.applicationId}
+                </span>
+              )}
+            </div>
           </div>
-          <p className="mt-1 text-sm text-slate-400">
-            ID server, channel, role, dan tautan banner dari konfigurasi `.env` Anda sudah dimuat otomatis di sini.
-          </p>
+          {loadingGuildConfig && (
+            <p className="mt-2 text-xs text-indigo-300">Memuat konfigurasi server terpilih...</p>
+          )}
 
           <form onSubmit={handleSave} className="mt-5 space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -491,20 +817,33 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   <input
                     type="text"
                     value={form[key]}
-                    onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+                    onChange={(e) => updateFormField(key, e.target.value)}
                     placeholder="Upload gambar atau tempel URL HTTPS / Google Drive publik..."
                     className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                   />
+                  {key !== 'welcomeBackgroundUrl' && form[key] && (
+                    <img
+                      key={form[key]}
+                      src={form[key]}
+                      alt={label}
+                      className="mt-2 max-h-24 rounded-md border border-slate-800 bg-slate-950/60 object-contain"
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
+                    />
+                  )}
                 </div>
               ))}
 
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                 <div className="mb-2 flex items-center justify-between text-xs">
                   <span className="font-medium text-slate-300">Pratinjau Live Welcome Banner</span>
-                  <span className="font-mono text-[11px] text-slate-500">735 × 250 px</span>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {primaryGuild?.name ?? 'Server'} · 735 × 250 px
+                  </span>
                 </div>
                 <img
-                  src={`/api/bot/welcome-preview?v=${previewVersion}`}
+                  src={`/api/bot/welcome-preview?guildId=${encodeURIComponent(primaryGuild?.id || selectedGuildId)}&url=${encodeURIComponent(form.welcomeBackgroundUrl)}&v=${previewVersion}`}
                   alt="Pratinjau Welcome Banner"
                   className="w-full rounded-md border border-slate-800 object-cover"
                 />
@@ -521,50 +860,363 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
               </p>
             )}
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
-            >
-              <Save className="h-4 w-4" />
-              {saving ? 'Menyimpan...' : 'Simpan Pemetaan'}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" />
+                {saving ? 'Menyimpan...' : 'Simpan Pemetaan'}
+              </button>
+              {isDirty && (
+                <span className="text-xs font-medium text-amber-300">
+                  Ada perubahan belum disimpan
+                </span>
+              )}
+            </div>
           </form>
         </section>
 
-        <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-100">Tiket Aktif</h2>
-            <span className="font-mono text-xs tabular-nums text-slate-400">
-              {activeTickets.length} terbuka
-            </span>
-          </div>
-          <p className="mt-1 text-sm text-slate-400">
-            Member dengan Member role dibatasi maksimal 1 tiket aktif lintas kategori Buy, Report, dan Ask.
-          </p>
-
-          {activeTickets.length === 0 ? (
-            <div className="mt-6 rounded-lg border border-slate-800 bg-slate-950 p-6 text-center text-sm text-slate-400">
-              Belum ada tiket terbuka saat ini.
+        <div className="space-y-6 lg:col-span-5">
+          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-slate-100">Tiket Aktif</h2>
+              <span className="font-mono text-xs tabular-nums text-slate-400">
+                {activeTickets.length} terbuka
+              </span>
             </div>
-          ) : (
-            <ul className="mt-4 divide-y divide-slate-800">
-              {activeTickets.map((t) => (
-                <li key={t.code} className="flex items-center justify-between py-3 text-sm">
-                  <div>
-                    <p className="font-medium text-slate-200">
-                      #{t.code} · {t.type.toUpperCase()}
-                    </p>
-                    <p className="text-xs text-slate-400">Pembuat: {t.username}</p>
-                  </div>
-                  <span className="font-mono text-xs text-slate-400">
-                    {new Date(t.createdAt).toLocaleDateString('id-ID')}
+            <p className="mt-1 text-sm text-slate-400">
+              Member dengan Member role dibatasi maksimal 1 tiket aktif lintas kategori Buy, Report, dan Ask.
+            </p>
+
+            {activeTickets.length === 0 ? (
+              <div className="mt-6 rounded-lg border border-slate-800 bg-slate-950 p-6 text-center text-sm text-slate-400">
+                Belum ada tiket terbuka saat ini.
+              </div>
+            ) : (
+              <ul className="mt-4 divide-y divide-slate-800">
+                {activeTickets.map((t) => (
+                  <li key={t.code} className="flex items-center justify-between py-3 text-sm">
+                    <div>
+                      <p className="font-medium text-slate-200">
+                        #{t.code} · {t.type.toUpperCase()}
+                      </p>
+                      <p className="text-xs text-slate-400">Pembuat: {t.username}</p>
+                    </div>
+                    <span className="font-mono text-xs text-slate-400">
+                      {new Date(t.createdAt).toLocaleDateString('id-ID')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Ticket className="h-4 w-4 text-indigo-400" />
+                <h2 className="text-base font-semibold text-slate-100">Panel Ticket Center</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setTicketPanelTitle(DEFAULT_TICKET_TITLE);
+                  setTicketPanelDesc(DEFAULT_TICKET_DESC);
+                  setTicketPanelFooter(DEFAULT_TICKET_FOOTER);
+                }}
+                className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200"
+              >
+                Gunakan Preset
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Buat &amp; kirim kartu Ticket Center dengan tombol <strong>Buy</strong>, <strong>Report</strong>, dan <strong>Ask</strong> ke channel pilihan di <strong>{primaryGuild?.name ?? 'server terpilih'}</strong>.
+            </p>
+
+            <form onSubmit={handleSendTicketPanel} className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Channel Tujuan Panel Ticket</label>
+                <select
+                  value={ticketPanelChannelId}
+                  onChange={(e) => setTicketPanelChannelId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="">Pilih channel...</option>
+                  {textChannels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      #{ch.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-300">Banner Ticket (GIF / Gambar)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:border-indigo-500">
+                    <ImagePlus className="h-3 w-3" />
+                    {ticketPanelUploading ? 'Mengunggah...' : 'Upload'}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      disabled={ticketPanelUploading}
+                      onChange={(e) => void handleTicketBannerUpload(e)}
+                    />
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={ticketPanelBannerUrl}
+                  onChange={(e) => setTicketPanelBannerUrl(e.target.value)}
+                  placeholder="Upload GIF/gambar atau tempel link HTTPS..."
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Judul Panel</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={ticketPanelTitle}
+                  onChange={(e) => setTicketPanelTitle(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Isi / Deskripsi</label>
+                <textarea
+                  rows={4}
+                  maxLength={2000}
+                  value={ticketPanelDesc}
+                  onChange={(e) => setTicketPanelDesc(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Footer (Opsional)</label>
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={ticketPanelFooter}
+                  onChange={(e) => setTicketPanelFooter(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="rounded-lg border border-slate-700/80 bg-[#2b2d31] p-3">
+                <p className="mb-2 text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                  Pratinjau Kartu Discord
+                </p>
+                {ticketPanelBannerUrl && (
+                  <img
+                    key={ticketPanelBannerUrl}
+                    src={ticketPanelBannerUrl}
+                    alt="Pratinjau Banner Ticket"
+                    className="mb-2.5 max-h-32 w-full rounded-md bg-slate-950/50 object-cover"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                  />
+                )}
+                <p className="text-sm font-bold text-white">{ticketPanelTitle || DEFAULT_TICKET_TITLE}</p>
+                <div className="my-2 border-t border-white/10" />
+                <div className="space-y-0.5 text-xs text-slate-200 whitespace-pre-line">
+                  {(ticketPanelDesc || DEFAULT_TICKET_DESC).replace(/\*\*/g, '')}
+                </div>
+                <div className="my-2 border-t border-white/10" />
+                <div className="flex flex-wrap gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded bg-[#4e5058] px-3 py-1.5 text-xs font-medium text-white">
+                    🛒 Buy
                   </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+                  <span className="inline-flex items-center gap-1.5 rounded bg-[#4e5058] px-3 py-1.5 text-xs font-medium text-white">
+                    ❗ Report
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 rounded bg-[#4e5058] px-3 py-1.5 text-xs font-medium text-white">
+                    ❔ Ask
+                  </span>
+                </div>
+                {ticketPanelFooter && (
+                  <p className="mt-2 text-[10px] text-slate-400">{ticketPanelFooter}</p>
+                )}
+              </div>
+
+              {ticketPanelFeedback && (
+                <p
+                  className={`text-xs font-medium ${
+                    ticketPanelFeedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {ticketPanelFeedback.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={ticketPanelBusy || textChannels.length === 0}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {ticketPanelBusy ? 'Mengirim Panel...' : 'Kirim Panel Ticket Center'}
+              </button>
+            </form>
+          </section>
+
+          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-indigo-400" />
+              <h2 className="text-base font-semibold text-slate-100">Panel Ambil Role (Tombol)</h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Kirim pesan dengan tombol interaktif ke channel di <strong>{primaryGuild?.name ?? 'server terpilih'}</strong> agar member bisa ambil atau lepas role secara otomatis.
+            </p>
+
+            <form onSubmit={handleSendRolePanel} className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Channel Tujuan Panel</label>
+                <select
+                  value={rolePanelChannelId}
+                  onChange={(e) => setRolePanelChannelId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="">Pilih channel...</option>
+                  {textChannels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      #{ch.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Judul Panel</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={rolePanelTitle}
+                  onChange={(e) => setRolePanelTitle(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Deskripsi</label>
+                <textarea
+                  rows={2}
+                  maxLength={1500}
+                  value={rolePanelDescription}
+                  onChange={(e) => setRolePanelDescription(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">Daftar Tombol Role</label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRolePanelItems((prev) =>
+                        prev.length >= 10 ? prev : [...prev, { roleId: '', label: '', emoji: '' }]
+                      )
+                    }
+                    disabled={rolePanelItems.length >= 10}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Tambah Role
+                  </button>
+                </div>
+
+                {rolePanelItems.map((item, idx) => (
+                  <div key={idx} className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={8}
+                      value={item.emoji}
+                      onChange={(e) =>
+                        setRolePanelItems((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, emoji: e.target.value } : row))
+                        )
+                      }
+                      placeholder="🎉"
+                      className="w-11 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-center text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                    <select
+                      value={item.roleId}
+                      onChange={(e) => {
+                        const rId = e.target.value;
+                        const roleObj = roles.find((r) => r.id === rId);
+                        setRolePanelItems((prev) =>
+                          prev.map((row, i) =>
+                            i === idx
+                              ? { ...row, roleId: rId, label: row.label || roleObj?.name || '' }
+                              : row
+                          )
+                        );
+                      }}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                    >
+                      <option value="">Pilih role...</option>
+                      {roles.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          @{r.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      value={item.label}
+                      onChange={(e) =>
+                        setRolePanelItems((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
+                        )
+                      }
+                      placeholder="Label"
+                      className="w-24 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                    {rolePanelItems.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRolePanelItems((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="rounded-md p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {rolePanelFeedback && (
+                <p
+                  className={`text-xs font-medium ${
+                    rolePanelFeedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {rolePanelFeedback.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={rolePanelBusy || textChannels.length === 0}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {rolePanelBusy ? 'Mengirim Panel...' : 'Kirim Panel Role ke Discord'}
+              </button>
+            </form>
+          </section>
+        </div>
       </div>
 
       <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-6">

@@ -5,12 +5,16 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  ActionRowBuilder,
   ActivityType,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   Client,
   EmbedBuilder,
   Events,
   GatewayIntentBits,
+  PermissionFlagsBits,
   REST,
   Routes,
 } from 'discord.js';
@@ -22,6 +26,7 @@ import {
   scanGuildStructure,
 } from './bot/guildScanner.ts';
 import {
+  buildTicketPanelPayload,
   handleGuildMemberAdd,
   handleGuildMemberRemove,
   handleInteractionCreate,
@@ -675,15 +680,33 @@ function triggerAutoPushIfEnabled(): void {
 
 const app = express();
 
+const DEFAULT_TRUSTED_VERCEL_ORIGIN = 'https://dashboard-linux-guard.vercel.app';
+
+function resolveStoreGuildId(raw?: unknown): string | null {
+  const requested = typeof raw === 'string' ? raw.trim() : '';
+  if (
+    requested &&
+    isValidSnowflakeId(requested) &&
+    (client?.guilds.cache.has(requested) || Object.prototype.hasOwnProperty.call(store.guilds, requested))
+  ) {
+    return requested;
+  }
+  return getPrimaryGuildId();
+}
+
 // Scoped CORS for Vercel <-> AI Studio two-way bridge
 app.use(['/api/bridge', '/api/bot'], (req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   const cfg = ensureBridgeConfig(store);
   const rawVercelUrl = cfg.vercelAppUrl || (process.env.VERCEL_APP_URL ?? '').trim();
   const parsedVercel = cfg.enabled && rawVercelUrl ? isSafeHttpsUrl(rawVercelUrl) : null;
+  const allowedOrigin =
+    origin && (origin === parsedVercel?.origin || origin === DEFAULT_TRUSTED_VERCEL_ORIGIN)
+      ? origin
+      : null;
 
-  if (origin && parsedVercel && origin === parsedVercel.origin) {
-    res.setHeader('Access-Control-Allow-Origin', parsedVercel.origin);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-vienna-sync-secret');
@@ -697,13 +720,12 @@ app.use(['/api/bridge', '/api/bot'], (req: Request, res: Response, next: NextFun
 
 // Route-level 10MB JSON limit specifically for direct asset uploads
 app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+  const body = req.body as { guildId?: unknown; field?: unknown; fileName?: unknown; dataUrl?: unknown };
+  const guildId = resolveStoreGuildId(body.guildId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
   }
-
-  const body = req.body as { field?: unknown; fileName?: unknown; dataUrl?: unknown };
   const field = typeof body.field === 'string' ? body.field.trim() : '';
   const allowedFields = new Set([
     'welcomeBackgroundUrl',
@@ -804,10 +826,19 @@ app.get('/api/bot/assets/:fileName', (req: Request, res: Response) => {
   res.send(fs.readFileSync(resolved));
 });
 
-app.get('/api/bot/welcome-preview', async (_req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+app.get('/api/bot/welcome-preview', async (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
   const gData = guildId ? ensureGuildData(store, guildId) : null;
-  const bgUrl = (process.env.WELCOME_BACKGROUND_URL ?? '').trim() || gData?.welcomeBackgroundUrl || '';
+  const requestedUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const safeRequestedUrl =
+    requestedUrl && (isLocalUploadedAssetPath(requestedUrl) || Boolean(isSafeHttpsUrl(requestedUrl)))
+      ? requestedUrl
+      : '';
+  const bgUrl =
+    safeRequestedUrl ||
+    gData?.welcomeBackgroundUrl ||
+    (process.env.WELCOME_BACKGROUND_URL ?? '').trim() ||
+    '';
   const mockMember = {
     displayName: 'MemberBaru',
     user: {
@@ -1035,15 +1066,19 @@ app.put('/api/bot/settings', (req: Request, res: Response) => {
   res.json({ settings: store.settings, status: buildStatusSnapshot() });
 });
 
-app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
-  const guildId = getPrimaryGuildId();
+app.get('/api/bot/guild-config', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
   if (!guildId) {
     res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
     return;
   }
-
   const gData = ensureGuildData(store, guildId);
+  res.json({ guildId, guildData: gData });
+});
+
+app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
   const body = req.body as Partial<{
+    guildId: string;
     adminRoleId: string;
     modRoleId: string;
     modLogChannelId: string;
@@ -1061,6 +1096,13 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
     qrisImageUrl: string;
     paymentLogImageUrl: string;
   }>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Belum ada Guild ID yang terdeteksi.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
 
   const fields: Array<[string, string | undefined, (v: string) => void]> = [
     ['adminRoleId', body.adminRoleId, (v) => { gData.adminRoleId = v; }],
@@ -1140,7 +1182,187 @@ app.put('/api/bot/vienna-config', async (req: Request, res: Response) => {
   saveStore(store);
   pushLog('system', 'Konfigurasi Guard Sistem Linux Store diperbarui', `Server ${guildId}`);
   triggerAutoPushIfEnabled();
-  res.json({ guildData: gData });
+  res.json({ guildId, guildData: gData });
+});
+
+app.post('/api/bot/role-panel/send', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot sedang offline. Sambungkan bot terlebih dahulu.' });
+    return;
+  }
+  const body = req.body as {
+    guildId?: unknown;
+    channelId?: unknown;
+    title?: unknown;
+    description?: unknown;
+    roles?: Array<{ roleId?: unknown; label?: unknown; emoji?: unknown }>;
+  };
+  const guildId = resolveStoreGuildId(body.guildId);
+  const channelId = isSnowflakeOrEmpty(typeof body.channelId === 'string' ? body.channelId : '');
+  if (!guildId || !channelId) {
+    res.status(400).json({ error: 'Pilih server dan channel tujuan terlebih dahulu.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  if (!channel || !channel.isTextBased()) {
+    res.status(400).json({ error: 'Channel tujuan harus berupa text channel yang valid.' });
+    return;
+  }
+  const botMember = guild.members.me;
+  if (botMember && !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    res.status(400).json({ error: 'Bot membutuhkan izin **Manage Roles** di server ini untuk memberikan role otomatis.' });
+    return;
+  }
+
+  const rawRoles = Array.isArray(body.roles) ? body.roles.slice(0, 10) : [];
+  const validItems: Array<{ roleId: string; label: string; emoji: string }> = [];
+  const seenRoleIds = new Set<string>();
+  for (const item of rawRoles) {
+    const rid = isSnowflakeOrEmpty(typeof item?.roleId === 'string' ? item.roleId : '');
+    if (!rid || rid === guild.id || seenRoleIds.has(rid)) continue;
+    const roleObj = guild.roles.cache.get(rid) ?? (await guild.roles.fetch(rid).catch(() => null));
+    if (!roleObj || roleObj.managed) continue;
+    seenRoleIds.add(rid);
+    const label = (typeof item?.label === 'string' && item.label.trim() ? item.label.trim() : roleObj.name).slice(0, 80);
+    const emoji = typeof item?.emoji === 'string' ? item.emoji.trim().slice(0, 24) : '';
+    validItems.push({ roleId: rid, label, emoji });
+  }
+  if (validItems.length === 0) {
+    res.status(400).json({ error: 'Pilih minimal 1 role valid yang dapat diberikan bot.' });
+    return;
+  }
+
+  const title = (typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'Ambil Role Otomatis').slice(0, 120);
+  const description = (
+    typeof body.description === 'string' && body.description.trim()
+      ? body.description.trim()
+      : 'Klik tombol di bawah untuk mengambil atau melepas role pilihanmu.'
+  ).slice(0, 1500);
+
+  const roleListText = validItems
+    .map((r) => `${r.emoji ? `${r.emoji} ` : '• '}<@&${r.roleId}> — **${r.label}**`)
+    .join('\n');
+
+  const embed = new EmbedBuilder()
+    .setColor(0x6366f1)
+    .setTitle(title)
+    .setDescription(`${description}\n\n${roleListText}`)
+    .setFooter({ text: 'Guard Sistem Linux Store • Klik tombol untuk ambil/lepas role' });
+
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  for (let i = 0; i < validItems.length; i += 5) {
+    const chunk = validItems.slice(i, i + 5);
+    const row = new ActionRowBuilder<ButtonBuilder>();
+    for (const item of chunk) {
+      const btn = new ButtonBuilder()
+        .setCustomId(`role:toggle:${item.roleId}`)
+        .setLabel(item.label)
+        .setStyle(ButtonStyle.Secondary);
+      if (item.emoji) {
+        try {
+          btn.setEmoji(item.emoji);
+        } catch {
+          // Ignore invalid emoji input
+        }
+      }
+      row.addComponents(btn);
+    }
+    rows.push(row);
+  }
+
+  try {
+    const sent = await channel.send({ embeds: [embed], components: rows });
+    pushLog('system', `Panel ambil role dikirim ke #${channel.name}`, `${validItems.length} role di ${guild.name}`);
+    res.json({ ok: true, messageId: sent.id, count: validItems.length });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim panel role ke channel Discord.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/ticket-panel/send', async (req: Request, res: Response) => {
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot sedang offline. Sambungkan bot terlebih dahulu.' });
+    return;
+  }
+  const body = req.body as {
+    guildId?: unknown;
+    channelId?: unknown;
+    title?: unknown;
+    description?: unknown;
+    footer?: unknown;
+    bannerUrl?: unknown;
+  };
+  const guildId = resolveStoreGuildId(body.guildId);
+  const channelId = isSnowflakeOrEmpty(typeof body.channelId === 'string' ? body.channelId : '');
+  if (!guildId || !channelId) {
+    res.status(400).json({ error: 'Pilih server dan channel tujuan Ticket Panel terlebih dahulu.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  if (!channel || !channel.isTextBased()) {
+    res.status(400).json({ error: 'Channel tujuan harus berupa text channel yang valid.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  if (typeof body.bannerUrl === 'string') {
+    const trimmedBanner = body.bannerUrl.trim();
+    if (!trimmedBanner) {
+      gData.ticketBannerUrl = '';
+    } else if (isLocalUploadedAssetPath(trimmedBanner)) {
+      gData.ticketBannerUrl = trimmedBanner;
+    } else if (isSafeHttpsUrl(trimmedBanner)) {
+      const resolved = await resolveImageOrPinterestUrl(trimmedBanner);
+      if (!resolved.ok) {
+        res.status(400).json({ error: `Banner Ticket: ${resolved.error ?? 'URL gambar tidak dapat dimuat.'}` });
+        return;
+      }
+      gData.ticketBannerUrl = trimmedBanner;
+    } else {
+      res.status(400).json({ error: 'URL Banner Ticket harus berupa tautan HTTPS publik atau hasil upload.' });
+      return;
+    }
+  }
+
+  gData.ticket.panelChannelId = channel.id;
+  if (typeof body.title === 'string' && body.title.trim()) {
+    gData.ticket.panelTitle = body.title.trim().slice(0, 120);
+  } else if (!gData.ticket.panelTitle) {
+    gData.ticket.panelTitle = '୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫';
+  }
+  if (typeof body.description === 'string' && body.description.trim()) {
+    gData.ticket.panelDescription = body.description.trim().slice(0, 2000);
+  } else if (!gData.ticket.panelDescription) {
+    gData.ticket.panelDescription =
+      '**Silahkan pilih TOMBOL di bawah ini :**\n• 🛒 Buy : Untuk Mengajukan Pembelian\n• ❗ Report : Untuk mengajukan Laporan\n• ❓ Ask : Untuk mengajukan Pertanyaan';
+  }
+  if (typeof body.footer === 'string') {
+    gData.ticket.panelFooter = body.footer.trim().slice(0, 200);
+  }
+
+  try {
+    const payload = await buildTicketPanelPayload(client, guild, gData);
+    const sent = await channel.send(payload);
+    gData.ticket.panelMessageId = sent.id;
+    saveStore(store);
+    pushLog('ticket', `Panel Ticket Center dikirim ke #${channel.name}`, guild.name);
+    triggerAutoPushIfEnabled();
+    res.json({ ok: true, messageId: sent.id, channelId: channel.id, guildData: gData });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim panel Ticket Center ke Discord.';
+    res.status(500).json({ error: msg });
+  }
 });
 
 app.post('/api/bot/products', async (req: Request, res: Response) => {

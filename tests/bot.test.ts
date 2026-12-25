@@ -61,6 +61,7 @@ import {
   getAllMusicSnapshots,
   getMusicSnapshot,
   handleVoiceStateUpdate,
+  interleaveTracksBySource,
   isAutoplayCandidatePlayable,
   isFullLengthSoundCloudTrack,
   isShortPreviewTitle,
@@ -1833,14 +1834,19 @@ test('music slash commands are registered and idle guild snapshot + controls res
   assert.match(JSON.stringify(rows[1].toJSON()), /music:autoplay/);
   assert.match(JSON.stringify(rows[1].toJSON()), /Autoplay: ON/);
 
-  // Test m!p multi-line command with YouTube Mix / Radio URL (like screenshot)
-  const parsedMulti = parseMusicPrefixCommand(
+  // m! prefix has been removed; g! and configured server prefix remain active
+  const removedPrefix = parseMusicPrefixCommand(
     'm!p\nhttps://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
     '!'
   );
+  assert.equal(removedPrefix, null);
+  const parsedMulti = parseMusicPrefixCommand(
+    'g!play\nhttps://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
+    '!'
+  );
   assert.deepEqual(parsedMulti, {
-    prefixUsed: 'm!',
-    trigger: 'p',
+    prefixUsed: 'g!',
+    trigger: 'play',
     arg: 'https://www.youtube.com/watch?v=f2lD7clyD3E&list=RDf2lD7clyD3E&start_radio=1',
   });
   assert.deepEqual(parseMusicPrefixCommand('!autoplay off', '!'), {
@@ -2886,8 +2892,9 @@ test('24/7 music mode registers /247, renders 24/7 controls, and never follows i
     trigger: '247',
     arg: 'on',
   });
-  assert.deepEqual(parseMusicPrefixCommand('m!24/7', '!'), {
-    prefixUsed: 'm!',
+  assert.equal(parseMusicPrefixCommand('m!24/7', '!'), null);
+  assert.deepEqual(parseMusicPrefixCommand('g!24/7', '!'), {
+    prefixUsed: 'g!',
     trigger: '24/7',
     arg: '',
   });
@@ -3169,6 +3176,179 @@ test('music prefix commands deduplicate rapid repeats and Started playing target
   await handleMessageCreate(client as never, makeMsg('m-dedup-2') as never, ctx);
   assert.equal(replies.length, 1);
 });
+
+test('autoplay interleaves Spotify, YouTube, SoundCloud, Audius, rejects junk titles, and stays silent when another instance is in voice', async () => {
+  // 1. Junk punctuation-only title rejected
+  assert.equal(
+    isAutoplayCandidatePlayable(
+      { title: '(x,,,,+', url: 'https://soundcloud.com/test/junk', durationSec: 180 },
+      new Set(),
+      new Set()
+    ),
+    false
+  );
+
+  // 2. Round-robin interleave avoids repeating previous source (soundcloud)
+  const makeTrack = (source: 'spotify' | 'youtube' | 'soundcloud' | 'other', id: string) => ({
+    id,
+    title: `Song ${source} ${id}`,
+    artist: 'Artist',
+    url: `https://example.com/${source}/${id}`,
+    source,
+    durationSec: 200,
+    durationFormatted: '3:20',
+    thumbnailUrl: null,
+    requestedBy: 'Autoplay',
+  });
+  const mixed = interleaveTracksBySource(
+    [
+      [makeTrack('soundcloud', 'sc1'), makeTrack('soundcloud', 'sc2')],
+      [makeTrack('spotify', 'sp1'), makeTrack('spotify', 'sp2')],
+      [makeTrack('youtube', 'yt1'), makeTrack('youtube', 'yt2')],
+      [makeTrack('other', 'au1')],
+    ],
+    'soundcloud',
+    6
+  );
+  assert.equal(mixed.length, 6);
+  assert.notEqual(mixed[0].source, 'soundcloud');
+  const uniqueSources = new Set(mixed.map((t) => t.source));
+  assert.equal(uniqueSources.size, 4);
+
+  // 3. Idle instance stays silent on g!skip when gateway shows bot is already in voice (on another instance)
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-other-instance-voice');
+  (guild.members as unknown as { me: { voice: { channelId: string } } }).me = {
+    voice: { channelId: 'vc-remote-1' },
+  };
+  const replies: string[] = [];
+  await handleMessageCreate(
+    client as never,
+    {
+      id: 'm-remote-skip-1',
+      content: 'G!skip',
+      author: { id: 'user-remote', tag: 'Tester#0001', bot: false },
+      guild,
+      channelId: 'vc-remote-1',
+      channel: { id: 'vc-remote-1', nsfw: false, send: async () => null },
+      member: {
+        id: 'user-remote',
+        guild,
+        permissions: { has: () => false },
+        roles: { cache: { has: () => false } },
+        voice: { channel: null },
+      },
+      attachments: new Map(),
+      embeds: [],
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      reply: async (payload: string | { content?: string }) => {
+        replies.push(typeof payload === 'string' ? payload : String(payload.content ?? ''));
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(replies.length, 0);
+});
+
+test('role:toggle button adds missing role, removes existing role, and rejects invalid or managed roles', async () => {
+  const ctx = createRuntimeContext();
+  const client = makeMockClient();
+  const roleId = '123456789012345678';
+  const managedRoleId = '123456789012345679';
+  const guildId = '111222333444555666';
+
+  const memberRoleSet = new Set<string>();
+  const addedRoles: string[] = [];
+  const removedRoles: string[] = [];
+
+  const rolesMap = new Map([
+    [roleId, { id: roleId, name: 'VIP', managed: false, position: 2 }],
+    [managedRoleId, { id: managedRoleId, name: 'BotRole', managed: true, position: 1 }],
+  ]);
+
+  const member = {
+    id: 'member-role-1',
+    roles: {
+      cache: { has: (id: string) => memberRoleSet.has(id) },
+      add: async (id: string) => {
+        addedRoles.push(id);
+        memberRoleSet.add(id);
+      },
+      remove: async (id: string) => {
+        removedRoles.push(id);
+        memberRoleSet.delete(id);
+      },
+    },
+  };
+
+  const guild = {
+    id: guildId,
+    name: 'Test Server',
+    roles: {
+      cache: { get: (id: string) => rolesMap.get(id) },
+      fetch: async (id: string) => rolesMap.get(id) ?? null,
+    },
+    members: {
+      fetch: async () => member,
+      me: {
+        permissions: { has: () => true },
+        roles: { highest: { position: 10 } },
+      },
+    },
+  };
+
+  const makeButtonInt = (customId: string) => {
+    const messages: string[] = [];
+    let deferred = false;
+    return {
+      customId,
+      guild,
+      guildId,
+      user: { id: member.id, tag: 'Member#0001' },
+      member,
+      deferred: false,
+      replied: false,
+      deferReply: async function () {
+        deferred = true;
+        this.deferred = true;
+      },
+      editReply: async function (payload: { content?: string }) {
+        messages.push(String(payload.content ?? ''));
+      },
+      reply: async function (payload: { content?: string }) {
+        this.replied = true;
+        messages.push(String(payload.content ?? ''));
+      },
+      _getMessages: () => messages,
+      _wasDeferred: () => deferred,
+    };
+  };
+
+  // 1. Add role when absent
+  const addInt = makeButtonInt(`role:toggle:${roleId}`);
+  await handleButton(client as never, addInt as never, ctx);
+  assert.deepEqual(addedRoles, [roleId]);
+  assert.match(addInt._getMessages().join(' '), /berhasil diberikan/i);
+
+  // 2. Remove role when present
+  const remInt = makeButtonInt(`role:toggle:${roleId}`);
+  await handleButton(client as never, remInt as never, ctx);
+  assert.deepEqual(removedRoles, [roleId]);
+  assert.match(remInt._getMessages().join(' '), /berhasil dilepas/i);
+
+  // 3. Reject managed role
+  const managedInt = makeButtonInt(`role:toggle:${managedRoleId}`);
+  await handleButton(client as never, managedInt as never, ctx);
+  assert.equal(addedRoles.length, 1);
+  assert.match(managedInt._getMessages().join(' '), /tidak dapat diberikan/i);
+
+  // 4. Reject invalid role ID
+  const invalidInt = makeButtonInt('role:toggle:not-a-snowflake');
+  await handleButton(client as never, invalidInt as never, ctx);
+  assert.match(invalidInt._getMessages().join(' '), /tidak valid/i);
+});
+
 
 
 

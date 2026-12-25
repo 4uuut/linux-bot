@@ -106,9 +106,16 @@ const AUTOPLAY_FALLBACK_QUERIES = [
   'lofi chill beats music',
 ];
 
+const SPOTIFY_AUTOPLAY_PLAYLIST_IDS = [
+  '37i9dQZEVXbObFQZ3JLcXt', // Top 50 Indonesia
+  '37i9dQZF1DXcBWIGoYBM5M', // Today's Top Hits
+];
+const SPOTIFY_AUTOPLAY_CACHE_TTL_MS = 30 * 60 * 1000;
+
 const sessions = new Map<string, GuildMusicSession>();
 const pendingRejoinTimers = new Map<string, NodeJS.Timeout>();
 const unplayableTrackCache = new Map<string, number>();
+let spotifyAutoplayCache: { tracks: InternalTrack[]; fetchedAt: number } | null = null;
 let sharedYtdl: Ytdl | null = null;
 let sodiumReadyStarted = false;
 let cachedScClientId: { id: string; fetchedAt: number } | null = null;
@@ -1006,6 +1013,8 @@ export function isAutoplayCandidatePlayable(
 ): boolean {
   if (!track.title?.trim() || !track.url?.trim()) return false;
   if (!isSafeHttpsUrl(track.url)) return false;
+  const letterCount = (track.title.match(/[a-zA-Z\p{L}]/gu) ?? []).length;
+  if (letterCount < 3) return false;
   if (UNAVAILABLE_TITLE_RX.test(track.title)) return false;
   if (isShortPreviewTitle(track.title, '')) return false;
   if (track.durationSec !== null && (track.durationSec < 65 || track.durationSec > 15 * 60)) {
@@ -1119,6 +1128,109 @@ async function searchSoundCloudCandidates(query: string, limit = 12): Promise<In
   }
 }
 
+async function fetchSpotifyAutoplayPool(requestedBy: string): Promise<InternalTrack[]> {
+  if (spotifyAutoplayCache && Date.now() - spotifyAutoplayCache.fetchedAt < SPOTIFY_AUTOPLAY_CACHE_TTL_MS) {
+    return shuffleInPlace(spotifyAutoplayCache.tracks.map((t) => ({ ...t, requestedBy })));
+  }
+
+  const loaded: InternalTrack[] = [];
+  for (const playlistId of SPOTIFY_AUTOPLAY_PLAYLIST_IDS) {
+    try {
+      const res = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([^<]+)<\/script>/);
+      if (!match?.[1]) continue;
+      const parsed = JSON.parse(match[1]) as {
+        props?: {
+          pageProps?: {
+            state?: {
+              data?: {
+                entity?: {
+                  coverArt?: { sources?: Array<{ url?: string }> };
+                  visualIdentity?: { image?: Array<{ url?: string }> };
+                  trackList?: Array<{
+                    uri?: string;
+                    title?: string;
+                    subtitle?: string;
+                    duration?: number;
+                    isPlayable?: boolean;
+                  }>;
+                };
+              };
+            };
+          };
+        };
+      };
+      const entity = parsed?.props?.pageProps?.state?.data?.entity;
+      const cover =
+        entity?.visualIdentity?.image?.[0]?.url ??
+        entity?.coverArt?.sources?.[0]?.url ??
+        null;
+      const safeCover = cover && isSafeHttpsUrl(cover) ? cover : null;
+
+      for (const item of entity?.trackList ?? []) {
+        if (item.isPlayable === false) continue;
+        const title = (item.title ?? '').trim();
+        const artist = (item.subtitle ?? '').replace(/\u00a0/g, ' ').trim() || 'Spotify';
+        const uriMatch = (item.uri ?? '').match(/^spotify:track:([a-zA-Z0-9]+)$/);
+        if (!title || !uriMatch?.[1]) continue;
+        const durationSec = typeof item.duration === 'number' && item.duration > 0 ? Math.round(item.duration / 1000) : null;
+        loaded.push({
+          id: uriMatch[1].slice(0, 8),
+          title: title.slice(0, 180),
+          artist: artist.slice(0, 120),
+          url: `https://open.spotify.com/track/${uriMatch[1]}`,
+          source: 'spotify',
+          durationSec,
+          durationFormatted: formatSeconds(durationSec),
+          thumbnailUrl: safeCover,
+          requestedBy,
+          audioLookupQuery: `${artist} ${title}`.trim(),
+        });
+      }
+    } catch {
+      // Skip playlist if unreachable
+    }
+  }
+
+  if (loaded.length > 0) {
+    spotifyAutoplayCache = { tracks: loaded, fetchedAt: Date.now() };
+  }
+  return shuffleInPlace(loaded.map((t) => ({ ...t, requestedBy })));
+}
+
+export function interleaveTracksBySource(
+  buckets: InternalTrack[][],
+  avoidSource?: MusicSourceKind | null,
+  maxCount = 6
+): InternalTrack[] {
+  const activeBuckets = buckets.filter((b) => b.length > 0).map((b) => [...b]);
+  if (avoidSource && activeBuckets.length > 1) {
+    activeBuckets.sort((a, b) => {
+      const aAvoid = a[0]?.source === avoidSource ? 1 : 0;
+      const bAvoid = b[0]?.source === avoidSource ? 1 : 0;
+      return aAvoid - bAvoid;
+    });
+  }
+  const out: InternalTrack[] = [];
+  let added = true;
+  while (out.length < maxCount && added) {
+    added = false;
+    for (const bucket of activeBuckets) {
+      if (out.length >= maxCount) break;
+      const item = bucket.shift();
+      if (item) {
+        out.push(item);
+        added = true;
+      }
+    }
+  }
+  return out;
+}
+
 async function findRelatedTracks(
   seedTrack: InternalTrack | null,
   excludeKeys: Set<string>,
@@ -1131,22 +1243,15 @@ async function findRelatedTracks(
     seedTrack?.artist && !/^(youtube|spotify|soundcloud|streaming|audius)$/i.test(seedTrack.artist.trim())
       ? seedTrack.artist.replace(/\s*(channel|official|vevo|music)$/i, '').trim()
       : '';
-  const candidateQueries: string[] = [];
-  if (seedArtist) {
-    candidateQueries.push(`${seedArtist} lagu`);
-  }
-  if (seedTitle) {
-    candidateQueries.push(seedTitle.split(/\s+/).slice(0, 4).join(' '));
-  }
-  const startIdx = crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length);
-  candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[startIdx]);
-  candidateQueries.push(AUTOPLAY_FALLBACK_QUERIES[(startIdx + 1) % AUTOPLAY_FALLBACK_QUERIES.length]);
+  const primaryQuery = seedArtist
+    ? `${seedArtist} lagu`
+    : seedTitle
+      ? seedTitle.split(/\s+/).slice(0, 4).join(' ')
+      : AUTOPLAY_FALLBACK_QUERIES[crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length)];
+  const fallbackQuery = AUTOPLAY_FALLBACK_QUERIES[crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length)];
 
-  const collected: InternalTrack[] = [];
   const seenLocal = new Set(excludeKeys);
-  const ytBlocked = Date.now() < youtubeAudioBlockedUntil;
-
-  const acceptCandidate = (t: InternalTrack): boolean => {
+  const acceptInto = (bucket: InternalTrack[], t: InternalTrack): boolean => {
     if (!isAutoplayCandidatePlayable(t, seenLocal, unplayableKeys)) {
       return false;
     }
@@ -1154,77 +1259,64 @@ async function findRelatedTracks(
     const titleKey = cleanSearchQuery(t.title).toLowerCase();
     seenLocal.add(key);
     if (titleKey) seenLocal.add(`title::${titleKey}`);
-    collected.push({ ...t, requestedBy });
+    bucket.push({ ...t, requestedBy });
     return true;
   };
 
-  for (const q of candidateQueries) {
-    if (collected.length >= maxCount) break;
+  // Query all 4 music sources in parallel so skip/autoplay rotates across
+  // Spotify, YouTube, SoundCloud, and Audius instead of locking onto SoundCloud only.
+  // (Even if YouTube direct ytdl audio is on cooldown on cloud IPs, resolvePlayableResource
+  // seamlessly plays the exact YouTube/Spotify track audio via SoundCloud/Audius fallback.)
+  const [spotifyRaw, ytRaw, scRaw, audiusRaw] = await Promise.all([
+    fetchSpotifyAutoplayPool(requestedBy).catch(() => []),
+    YouTube.search(primaryQuery, { limit: 10, type: 'video' })
+      .then((res) => (res.length > 0 ? res : YouTube.search(fallbackQuery, { limit: 10, type: 'video' })))
+      .catch(() => []),
+    searchSoundCloudCandidates(fallbackQuery, 10).catch(() => []),
+    searchAudiusCandidates(fallbackQuery, 8).catch(() => []),
+  ]);
 
-    // Prioritize directly playable SoundCloud full-length tracks when YouTube audio is blocked/cooldown
-    if (ytBlocked) {
-      const scResults = await searchSoundCloudCandidates(q, Math.max(12, maxCount + 6));
-      for (const sc of scResults) {
-        if (collected.length >= maxCount) break;
-        acceptCandidate(sc);
-      }
-      if (collected.length < maxCount) {
-        const audiusResults = await searchAudiusCandidates(q, Math.max(10, maxCount + 4));
-        for (const au of audiusResults) {
-          if (collected.length >= maxCount) break;
-          acceptCandidate(au);
-        }
-      }
-      continue;
-    }
+  const spotifyBucket: InternalTrack[] = [];
+  const ytBucket: InternalTrack[] = [];
+  const scBucket: InternalTrack[] = [];
+  const audiusBucket: InternalTrack[] = [];
 
-    const ytResults = await YouTube.search(q, { limit: Math.max(12, maxCount + 4), type: 'video' }).catch(() => []);
-    const shuffledYt = shuffleInPlace([...ytResults]);
-    for (const vid of shuffledYt) {
-      if (collected.length >= maxCount) break;
-      const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
-      if (mapped) acceptCandidate(mapped);
-    }
-
-    if (collected.length < maxCount) {
-      const scResults = await searchSoundCloudCandidates(q, 12);
-      for (const sc of scResults) {
-        if (collected.length >= maxCount) break;
-        acceptCandidate(sc);
-      }
-    }
-
-    if (collected.length < maxCount) {
-      const audiusResults = await searchAudiusCandidates(q, 10);
-      for (const au of audiusResults) {
-        if (collected.length >= maxCount) break;
-        acceptCandidate(au);
-      }
-    }
+  for (const sp of spotifyRaw) {
+    if (spotifyBucket.length >= maxCount) break;
+    acceptInto(spotifyBucket, sp);
   }
+  for (const vid of shuffleInPlace([...ytRaw])) {
+    if (ytBucket.length >= maxCount) break;
+    const mapped = mapYouTubeVideoToTrack(vid, requestedBy);
+    if (mapped) acceptInto(ytBucket, mapped);
+  }
+  for (const sc of scRaw) {
+    if (scBucket.length >= maxCount) break;
+    acceptInto(scBucket, sc);
+  }
+  for (const au of audiusRaw) {
+    if (audiusBucket.length >= maxCount) break;
+    acceptInto(audiusBucket, au);
+  }
+
+  // Rotate source priority starting after lastPlayedTrack.source so consecutive skips vary sources.
+  const orderedBuckets = shuffleInPlace([spotifyBucket, ytBucket, scBucket, audiusBucket]);
+  let collected = interleaveTracksBySource(orderedBuckets, seedTrack?.source ?? null, maxCount);
 
   // Last-resort fallback: if history excluded everything, relax history (still strictly block unplayable!)
   if (collected.length === 0) {
     const emptyHistory = new Set<string>();
-    const fallbackQuery = AUTOPLAY_FALLBACK_QUERIES[crypto.randomInt(0, AUTOPLAY_FALLBACK_QUERIES.length)];
-    const scFallback = await searchSoundCloudCandidates(fallbackQuery, 15);
-    for (const sc of scFallback) {
-      if (collected.length >= maxCount) break;
-      if (isAutoplayCandidatePlayable(sc, emptyHistory, unplayableKeys)) {
-        emptyHistory.add(normalizeTrackKey(sc));
-        collected.push({ ...sc, requestedBy });
-      }
-    }
-    if (collected.length < maxCount) {
-      const audiusFallback = await searchAudiusCandidates(fallbackQuery, 12);
-      for (const au of audiusFallback) {
-        if (collected.length >= maxCount) break;
-        if (isAutoplayCandidatePlayable(au, emptyHistory, unplayableKeys)) {
-          emptyHistory.add(normalizeTrackKey(au));
-          collected.push({ ...au, requestedBy });
-        }
-      }
-    }
+    const spFallback = spotifyRaw.filter((t) => isAutoplayCandidatePlayable(t, emptyHistory, unplayableKeys));
+    const ytFallback = ytRaw
+      .map((v) => mapYouTubeVideoToTrack(v, requestedBy))
+      .filter((t): t is InternalTrack => t !== null && isAutoplayCandidatePlayable(t, emptyHistory, unplayableKeys));
+    const scFallback = scRaw.filter((t) => isAutoplayCandidatePlayable(t, emptyHistory, unplayableKeys));
+    const auFallback = audiusRaw.filter((t) => isAutoplayCandidatePlayable(t, emptyHistory, unplayableKeys));
+    collected = interleaveTracksBySource(
+      [spFallback, ytFallback, scFallback, auFallback],
+      seedTrack?.source ?? null,
+      maxCount
+    );
   }
 
   return collected.slice(0, maxCount);

@@ -8,12 +8,13 @@ import type { LogCategory, VercelBridgeConfig, VercelBridgeStatus } from '../src
 
 const DEFAULT_AISTUDIO_URL =
   'https://ais-dev-4aqd6are4wia4aprues5xa-192733201438.asia-northeast1.run.app';
+const DEFAULT_VERCEL_APP_URL = 'https://dashboard-linux-guard.vercel.app';
 
 export function ensureBridgeConfig(store: PersistedStore): VercelBridgeConfig {
   if (!store.bridgeConfig) {
     store.bridgeConfig = {
-      enabled: false,
-      vercelAppUrl: (process.env.VERCEL_APP_URL ?? '').trim(),
+      enabled: true,
+      vercelAppUrl: (process.env.VERCEL_APP_URL ?? '').trim() || DEFAULT_VERCEL_APP_URL,
       deployHookUrl: (process.env.VERCEL_DEPLOY_HOOK_URL ?? '').trim(),
       autoSyncOnChange: true,
       syncSecret: '',
@@ -22,6 +23,8 @@ export function ensureBridgeConfig(store: PersistedStore): VercelBridgeConfig {
       lastSyncStatus: null,
       lastSyncMessage: null,
     };
+  } else if (!store.bridgeConfig.vercelAppUrl) {
+    store.bridgeConfig.vercelAppUrl = (process.env.VERCEL_APP_URL ?? '').trim() || DEFAULT_VERCEL_APP_URL;
   }
   return store.bridgeConfig;
 }

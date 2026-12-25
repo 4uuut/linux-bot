@@ -424,8 +424,7 @@ export function MusicTab({ status, prefix }: MusicTabProps) {
           <code className="font-mono text-indigo-300">/queue</code>,{' '}
           <code className="font-mono text-indigo-300">/leave</code> — juga bisa pakai{' '}
           <code className="font-mono text-indigo-300">g!play &lt;link YT/Spotify&gt;</code>,{' '}
-          <code className="font-mono text-indigo-300">g!skip</code>,{' '}
-          <code className="font-mono text-indigo-300">m!p &lt;link YouTube/Mix&gt;</code>, atau{' '}
+          <code className="font-mono text-indigo-300">g!skip</code>, atau{' '}
           <code className="font-mono text-indigo-300">{prefix}247 on</code>. Mode 24/7 memastikan bot tetap memutar musik nonstop &amp; tidak ikut keluar saat pengundang meninggalkan voice channel.
         </p>
       </section>
