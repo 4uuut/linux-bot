@@ -2580,6 +2580,116 @@ app.get('/api/bot/store-suite/export-csv', (req: Request, res: Response) => {
   res.send(`\uFEFF${csv}`);
 });
 
+app.delete('/api/bot/store-suite/invoice/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID transaksi wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const target = gData.invoices.find((i) => i.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Data transaksi tidak ditemukan.' });
+    return;
+  }
+  gData.invoices = gData.invoices.filter((i) => i.id !== id);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Transaksi #${target.ticketCode} dihapus dari dashboard`, `${target.product} · ${guildId}`);
+  res.json({ ok: true, deletedId: id });
+});
+
+app.delete('/api/bot/store-suite/vouch/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID testimoni wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const before = (gData.vouches ?? []).length;
+  gData.vouches = (gData.vouches ?? []).filter((v) => v.id !== id);
+  if (gData.vouches.length === before) {
+    res.status(404).json({ error: 'Testimoni tidak ditemukan.' });
+    return;
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Testimoni ${id} dihapus dari dashboard`, guildId);
+  res.json({ ok: true, deletedId: id });
+});
+
+app.delete('/api/bot/store-suite/transcript/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID transkrip wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const before = (gData.transcripts ?? []).length;
+  gData.transcripts = (gData.transcripts ?? []).filter((t) => t.id !== id);
+  if (gData.transcripts.length === before) {
+    res.status(404).json({ error: 'Arsip transkrip tidak ditemukan.' });
+    return;
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Transkrip ${id} dihapus dari dashboard`, guildId);
+  res.json({ ok: true, deletedId: id });
+});
+
+app.post('/api/bot/store-suite/reset', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const scopes = (body.scopes ?? {}) as Record<string, unknown>;
+  const resetInvoices = scopes.invoices === true;
+  const resetVouches = scopes.vouches === true;
+  const resetTranscripts = scopes.transcripts === true;
+  const resetCustomers = scopes.customers === true;
+  const resetActiveTickets = scopes.activeTickets === true;
+
+  if (!resetInvoices && !resetVouches && !resetTranscripts && !resetCustomers && !resetActiveTickets) {
+    res.status(400).json({ error: 'Pilih minimal satu jenis data yang ingin direset.' });
+    return;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const cleared: Record<string, number> = {};
+
+  if (resetInvoices) {
+    cleared.invoices = gData.invoices.length;
+    gData.invoices = [];
+  }
+  if (resetVouches) {
+    cleared.vouches = (gData.vouches ?? []).length;
+    gData.vouches = [];
+  }
+  if (resetTranscripts) {
+    cleared.transcripts = (gData.transcripts ?? []).length;
+    gData.transcripts = [];
+  }
+  if (resetCustomers) {
+    cleared.customers = Object.keys(gData.customerProfiles ?? {}).length;
+    gData.customerProfiles = {};
+  }
+  if (resetActiveTickets) {
+    cleared.activeTickets = gData.activeTickets.length;
+    gData.activeTickets = [];
+  }
+
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  const summaryParts = Object.entries(cleared).map(([k, v]) => `${k}: ${v}`);
+  pushLog('system', 'Reset data testing dari dashboard', `${guildId} · ${summaryParts.join(', ')}`);
+  res.json({ ok: true, cleared });
+});
+
 app.put('/api/bot/store-suite/settings', (req: Request, res: Response) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const guildId = resolveStoreGuildId(body.guildId);
@@ -2935,6 +3045,25 @@ app.post('/api/bot/promo/codes/:code/announce', async (req: Request, res: Respon
       error: err instanceof Error ? err.message : 'Gagal mengirim pengumuman promo ke Discord.',
     });
   }
+});
+
+app.delete('/api/bot/promo/customer/:userId', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const userId = String(req.params.userId ?? '').trim();
+  if (!guildId || !/^\d{5,25}$/.test(userId)) {
+    res.status(400).json({ error: 'Guild ID dan User ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  if (!gData.customerProfiles || !gData.customerProfiles[userId]) {
+    res.status(404).json({ error: 'Profil pelanggan tidak ditemukan.' });
+    return;
+  }
+  delete gData.customerProfiles[userId];
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Profil pelanggan ${userId} dihapus dari dashboard`, guildId);
+  res.json({ ok: true, deletedUserId: userId });
 });
 
 app.put('/api/bot/promo/settings', (req: Request, res: Response) => {

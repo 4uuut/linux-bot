@@ -6,6 +6,7 @@ import {
   Megaphone,
   Plus,
   Power,
+  RotateCcw,
   Save,
   Tag,
   Trash2,
@@ -114,6 +115,8 @@ export function PromoRetentionTab({ status, onRefresh }: PromoRetentionTabProps)
   const [followUpEnabled, setFollowUpEnabled] = useState(true);
   const [followUpMessage, setFollowUpMessage] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [confirmResetCustomers, setConfirmResetCustomers] = useState(false);
+  const [busyCustomer, setBusyCustomer] = useState<string | null>(null);
 
   const selectedGuild = useMemo(() => {
     if (guildId) {
@@ -328,6 +331,57 @@ export function PromoRetentionTab({ status, onRefresh }: PromoRetentionTabProps)
       });
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function handleDeleteCustomer(userId: string) {
+    if (!selectedGuild) return;
+    setBusyCustomer(userId);
+    setFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/bot/promo/customer/${encodeURIComponent(userId)}?guildId=${encodeURIComponent(selectedGuild.id)}`,
+        { method: 'DELETE' }
+      );
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Gagal menghapus profil pelanggan.');
+      setFeedback({ type: 'ok', text: 'Profil pelanggan berhasil dihapus.' });
+      await loadData(selectedGuild.id);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus profil pelanggan.',
+      });
+    } finally {
+      setBusyCustomer(null);
+    }
+  }
+
+  async function handleResetAllCustomers() {
+    if (!selectedGuild) return;
+    setBusyCustomer('ALL');
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/bot/store-suite/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guildId: selectedGuild.id,
+          scopes: { customers: true },
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Gagal mereset data pelanggan.');
+      setConfirmResetCustomers(false);
+      setFeedback({ type: 'ok', text: 'Semua data poin & pelanggan setia berhasil direset.' });
+      await loadData(selectedGuild.id);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mereset data pelanggan.',
+      });
+    } finally {
+      setBusyCustomer(null);
     }
   }
 
@@ -786,14 +840,48 @@ export function PromoRetentionTab({ status, onRefresh }: PromoRetentionTabProps)
         </section>
 
         <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-6">
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Trophy className="h-4 w-4 text-amber-400" />
-            Leaderboard Pelanggan Setia
-          </h3>
-          <p className="mt-1 text-xs text-slate-400">
-            Dicek dari Discord dengan perintah <code className="font-mono text-indigo-300">/poin cek</code> atau{' '}
-            <code className="font-mono text-indigo-300">/poin top</code>.
-          </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Trophy className="h-4 w-4 text-amber-400" />
+                Leaderboard Pelanggan Setia
+              </h3>
+              <p className="mt-1 text-xs text-slate-400">
+                Dicek dari Discord dengan perintah <code className="font-mono text-indigo-300">/poin cek</code> atau{' '}
+                <code className="font-mono text-indigo-300">/poin top</code>.
+              </p>
+            </div>
+            {(payload?.customers.length ?? 0) > 0 && (
+              confirmResetCustomers ? (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={busyCustomer === 'ALL'}
+                    onClick={() => void handleResetAllCustomers()}
+                    className="rounded bg-rose-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                  >
+                    {busyCustomer === 'ALL' ? '...' : 'Ya, Reset'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetCustomers(false)}
+                    className="rounded bg-slate-700 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-600"
+                  >
+                    Batal
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetCustomers(true)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset
+                </button>
+              )
+            )}
+          </div>
           <div className="mt-4 space-y-2">
             {(!payload || payload.customers.length === 0) ? (
               <p className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">
@@ -826,11 +914,22 @@ export function PromoRetentionTab({ status, onRefresh }: PromoRetentionTabProps)
                       {c.paidCount}x transaksi · Terakhir: {c.lastProduct || '-'}
                     </p>
                   </div>
-                  <div className="shrink-0 text-right font-mono">
-                    <p className="text-xs font-bold text-amber-300">
-                      {c.points.toLocaleString('id-ID')} pts
-                    </p>
-                    <p className="text-[11px] text-slate-400">{formatRp(c.totalSpent)}</p>
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    <div className="text-right font-mono">
+                      <p className="text-xs font-bold text-amber-300">
+                        {c.points.toLocaleString('id-ID')} pts
+                      </p>
+                      <p className="text-[11px] text-slate-400">{formatRp(c.totalSpent)}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyCustomer === c.userId}
+                      onClick={() => void handleDeleteCustomer(c.userId)}
+                      title="Hapus profil pelanggan ini"
+                      className="rounded border border-rose-500/25 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
                   </div>
                 </div>
               ))

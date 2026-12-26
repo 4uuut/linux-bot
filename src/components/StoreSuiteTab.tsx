@@ -6,9 +6,12 @@ import {
   Download,
   MessageSquareHeart,
   Power,
+  RotateCcw,
   Save,
   Star,
   Store,
+  Trash2,
+  X,
 } from 'lucide-react';
 import type { BotStatusSnapshot, StoreStatusConfig, VouchEntry } from '../types';
 
@@ -109,6 +112,19 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
   const [closedChannelName, setClosedChannelName] = useState('🔴・toko-tutup');
   const [closedMessage, setClosedMessage] = useState('');
   const [announceOnToggle, setAnnounceOnToggle] = useState(true);
+
+  // Delete & reset testing data state (in-app confirmation, no window.confirm)
+  const [confirmDelete, setConfirmDelete] = useState<{ kind: 'invoice' | 'vouch' | 'transcript'; id: string } | null>(null);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetScopes, setResetScopes] = useState({
+    invoices: true,
+    vouches: true,
+    transcripts: true,
+    customers: false,
+    activeTickets: false,
+  });
 
   const selectedGuild = useMemo(() => {
     if (guildId) {
@@ -256,6 +272,81 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
     setPurchaseWelcomeMessage((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${token}`);
   }
 
+  async function handleDeleteItem(kind: 'invoice' | 'vouch' | 'transcript', id: string) {
+    if (!selectedGuild) return;
+    const key = `${kind}:${id}`;
+    setDeletingKey(key);
+    setFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/bot/store-suite/${kind}/${encodeURIComponent(id)}?guildId=${encodeURIComponent(selectedGuild.id)}`,
+        { method: 'DELETE' }
+      );
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Gagal menghapus data.');
+      setConfirmDelete(null);
+      const label = kind === 'invoice' ? 'Transaksi' : kind === 'vouch' ? 'Testimoni' : 'Transkrip';
+      setFeedback({ type: 'ok', text: `${label} berhasil dihapus.` });
+      await loadSuite(selectedGuild.id);
+      await onRefresh();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus data.',
+      });
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
+  async function handleResetTestingData() {
+    if (!selectedGuild) return;
+    const hasAny = Object.values(resetScopes).some(Boolean);
+    if (!hasAny) {
+      setFeedback({ type: 'err', text: 'Pilih minimal satu jenis data yang ingin direset.' });
+      return;
+    }
+    setResetting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/bot/store-suite/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guildId: selectedGuild.id,
+          scopes: resetScopes,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        cleared?: Record<string, number>;
+      };
+      if (!res.ok) throw new Error(json.error || 'Gagal mereset data testing.');
+      setResetModalOpen(false);
+      const parts = Object.entries(json.cleared ?? {}).map(([k, v]) => {
+        if (k === 'invoices') return `${v} transaksi`;
+        if (k === 'vouches') return `${v} testimoni`;
+        if (k === 'transcripts') return `${v} transkrip`;
+        if (k === 'customers') return `${v} pelanggan`;
+        if (k === 'activeTickets') return `${v} tiket aktif`;
+        return `${k}: ${v}`;
+      });
+      setFeedback({
+        type: 'ok',
+        text: `Reset data selesai (${parts.join(', ') || 'bersih'}). Pengaturan toko, pricelist, & channel tetap aman.`,
+      });
+      await loadSuite(selectedGuild.id);
+      await onRefresh();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal mereset data testing.',
+      });
+    } finally {
+      setResetting(false);
+    }
+  }
+
   const isOpen = suite?.storeStatus.isOpen !== false;
   const summary = suite?.salesSummary;
   const averageRating = useMemo(() => {
@@ -287,7 +378,7 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Pilih Server"
             value={selectedGuild.id}
@@ -307,6 +398,14 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
             <Download className="h-3.5 w-3.5" />
             Ekspor CSV
           </a>
+          <button
+            type="button"
+            onClick={() => setResetModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset Data
+          </button>
         </div>
       </div>
 
@@ -644,20 +743,54 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
             </p>
           ) : (
             <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-              {suite?.vouches.slice(0, 20).map((v) => (
-                <div key={v.id} className="rounded-lg bg-slate-950/60 p-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-slate-200">
-                      {v.buyerTag} · #{v.ticketCode}
-                    </span>
-                    <span className="text-amber-400">{'⭐'.repeat(v.rating)}</span>
+              {suite?.vouches.slice(0, 20).map((v) => {
+                const isConfirming = confirmDelete?.kind === 'vouch' && confirmDelete.id === v.id;
+                const isBusy = deletingKey === `vouch:${v.id}`;
+                return (
+                  <div key={v.id} className="rounded-lg bg-slate-950/60 p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-slate-200">
+                        {v.buyerTag} · #{v.ticketCode}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="text-amber-400">{'⭐'.repeat(v.rating)}</span>
+                        {isConfirming ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteItem('vouch', v.id)}
+                              className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                            >
+                              {isBusy ? '...' : 'Ya'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelete(null)}
+                              className="rounded bg-slate-700 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-slate-600"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            title="Hapus testimoni"
+                            onClick={() => setConfirmDelete({ kind: 'vouch', id: v.id })}
+                            className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      {v.product} · {formatRp(v.amount)}
+                    </p>
+                    {v.review && <p className="mt-1.5 text-slate-300">“{v.review}”</p>}
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-400">
-                    {v.product} · {formatRp(v.amount)}
-                  </p>
-                  {v.review && <p className="mt-1.5 text-slate-300">“{v.review}”</p>}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -673,28 +806,62 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
             </p>
           ) : (
             <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-              {suite?.transcripts.map((t) => (
-                <div
-                  key={t.id}
-                  className="flex items-center justify-between gap-3 rounded-lg bg-slate-950/60 px-3 py-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate font-medium text-slate-200">
-                      #{t.ticketCode} · {t.ticketType.toUpperCase()} ({t.messageCount} pesan)
-                    </p>
-                    <p className="truncate text-[11px] text-slate-500">
-                      {formatDateTime(t.createdAt)} · Ditutup oleh {t.closedByTag}
-                    </p>
-                  </div>
-                  <a
-                    href={`/api/bot/store-suite/transcript/${encodeURIComponent(t.id)}?guildId=${encodeURIComponent(selectedGuild.id)}`}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+              {suite?.transcripts.map((t) => {
+                const isConfirming = confirmDelete?.kind === 'transcript' && confirmDelete.id === t.id;
+                const isBusy = deletingKey === `transcript:${t.id}`;
+                return (
+                  <div
+                    key={t.id}
+                    className="flex items-center justify-between gap-3 rounded-lg bg-slate-950/60 px-3 py-2 text-xs"
                   >
-                    <Download className="h-3 w-3" />
-                    .txt
-                  </a>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-slate-200">
+                        #{t.ticketCode} · {t.ticketType.toUpperCase()} ({t.messageCount} pesan)
+                      </p>
+                      <p className="truncate text-[11px] text-slate-500">
+                        {formatDateTime(t.createdAt)} · Ditutup oleh {t.closedByTag}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <a
+                        href={`/api/bot/store-suite/transcript/${encodeURIComponent(t.id)}?guildId=${encodeURIComponent(selectedGuild.id)}`}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                      >
+                        <Download className="h-3 w-3" />
+                        .txt
+                      </a>
+                      {isConfirming ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteItem('transcript', t.id)}
+                            className="rounded bg-rose-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                          >
+                            {isBusy ? '...' : 'Ya'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDelete(null)}
+                            className="rounded bg-slate-700 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-600"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          title="Hapus transkrip"
+                          onClick={() => setConfirmDelete({ kind: 'transcript', id: t.id })}
+                          className="rounded border border-rose-500/25 bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -702,7 +869,28 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
 
       {/* Transaksi Selesai Terbaru */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-        <h3 className="mb-3 text-sm font-semibold text-slate-100">Transaksi Selesai Terbaru</h3>
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-slate-100">Transaksi Selesai Terbaru</h3>
+          {(summary?.recentPaid.length ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setResetScopes({
+                  invoices: true,
+                  vouches: false,
+                  transcripts: false,
+                  customers: false,
+                  activeTickets: false,
+                });
+                setResetModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+            >
+              <Trash2 className="h-3 w-3" />
+              Hapus Semua
+            </button>
+          )}
+        </div>
         {(summary?.recentPaid.length ?? 0) === 0 ? (
           <p className="text-xs text-slate-500">Belum ada transaksi yang sudah di-ACC.</p>
         ) : (
@@ -714,26 +902,189 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
                   <th className="py-2 pr-4 font-medium">Tiket</th>
                   <th className="py-2 pr-4 font-medium">Produk</th>
                   <th className="py-2 pr-4 font-medium">Penjual / PJ</th>
-                  <th className="py-2 text-right font-medium">Nominal</th>
+                  <th className="py-2 pr-4 text-right font-medium">Nominal</th>
+                  <th className="py-2 text-right font-medium">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {summary?.recentPaid.map((row) => (
-                  <tr key={row.id}>
-                    <td className="py-2 pr-4 text-slate-400">{formatDateTime(row.updatedAt)}</td>
-                    <td className="py-2 pr-4 font-mono text-indigo-300">#{row.ticketCode}</td>
-                    <td className="py-2 pr-4 text-slate-200">{row.product}</td>
-                    <td className="py-2 pr-4 text-slate-400">{row.seller}</td>
-                    <td className="py-2 text-right font-mono tabular-nums text-emerald-300">
-                      {formatRp(row.amount)}
-                    </td>
-                  </tr>
-                ))}
+                {summary?.recentPaid.map((row) => {
+                  const isConfirming = confirmDelete?.kind === 'invoice' && confirmDelete.id === row.id;
+                  const isBusy = deletingKey === `invoice:${row.id}`;
+                  return (
+                    <tr key={row.id}>
+                      <td className="py-2 pr-4 text-slate-400">{formatDateTime(row.updatedAt)}</td>
+                      <td className="py-2 pr-4 font-mono text-indigo-300">#{row.ticketCode}</td>
+                      <td className="py-2 pr-4 text-slate-200">{row.product}</td>
+                      <td className="py-2 pr-4 text-slate-400">{row.seller}</td>
+                      <td className="py-2 pr-4 text-right font-mono tabular-nums text-emerald-300">
+                        {formatRp(row.amount)}
+                      </td>
+                      <td className="py-2 text-right">
+                        {isConfirming ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteItem('invoice', row.id)}
+                              className="rounded bg-rose-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                            >
+                              {isBusy ? '...' : 'Hapus'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDelete(null)}
+                              className="rounded bg-slate-700 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-600"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            title="Hapus transaksi ini"
+                            onClick={() => setConfirmDelete({ kind: 'invoice', id: row.id })}
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Hapus
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+
+      {/* Modal Reset Data Testing (in-app, tanpa window.confirm) */}
+      {resetModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-data-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="reset-data-title" className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                  <RotateCcw className="h-4 w-4 text-rose-400" />
+                  Reset Data Testing ({selectedGuild.name})
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Pilih data yang ingin dikosongkan. Pengaturan toko, pricelist, role, channel, dan kode promo tetap aman.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5 text-xs text-slate-200">
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={resetScopes.invoices}
+                  onChange={(e) => setResetScopes((s) => ({ ...s, invoices: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500"
+                />
+                <span>
+                  <strong className="block text-slate-100">Riwayat Pembelian &amp; Rekap Omset</strong>
+                  <span className="text-[11px] text-slate-400">
+                    Menghapus semua invoice, Produk Terlaris, &amp; Rekap Penjual.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={resetScopes.vouches}
+                  onChange={(e) => setResetScopes((s) => ({ ...s, vouches: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500"
+                />
+                <span>
+                  <strong className="block text-slate-100">Testimoni / Vouch</strong>
+                  <span className="text-[11px] text-slate-400">
+                    Mengosongkan daftar rating bintang ({suite?.vouches.length ?? 0} data).
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={resetScopes.transcripts}
+                  onChange={(e) => setResetScopes((s) => ({ ...s, transcripts: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500"
+                />
+                <span>
+                  <strong className="block text-slate-100">Arsip Transkrip Tiket</strong>
+                  <span className="text-[11px] text-slate-400">
+                    Menghapus arsip .txt tiket ({suite?.transcripts.length ?? 0} data).
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={resetScopes.customers}
+                  onChange={(e) => setResetScopes((s) => ({ ...s, customers: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-rose-500"
+                />
+                <span>
+                  <strong className="block text-slate-100">Profil Pelanggan &amp; Poin Loyalitas</strong>
+                  <span className="text-[11px] text-slate-400">
+                    Mengosongkan leaderboard poin &amp; status VIP di tab Promo &amp; Retensi.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={resetScopes.activeTickets}
+                  onChange={(e) => setResetScopes((s) => ({ ...s, activeTickets: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500"
+                />
+                <span>
+                  <strong className="block text-amber-200">Catatan Tiket Aktif (Opsional)</strong>
+                  <span className="text-[11px] text-slate-400">
+                    Hanya bersihkan cache tiket di bot (tidak menghapus channel Discord).
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={resetting}
+                onClick={() => void handleResetTestingData()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {resetting ? 'Mereset...' : 'Ya, Reset Data Terpilih'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
