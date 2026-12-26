@@ -82,8 +82,36 @@ import type {
   ModCase,
   PunishmentType,
   QrisInvoice,
+  PromoCode,
   TicketType,
+  TranscriptEntry,
+  VouchEntry,
 } from '../src/types.ts';
+import {
+  MAX_TRANSCRIPTS_PER_GUILD,
+  MAX_VOUCHES_PER_GUILD,
+  buildSalesSummaryEmbed,
+  buildVouchEmbed,
+  buildVouchPromptRow,
+  computeSalesSummary,
+  ensureStoreStatus,
+  formatTicketTranscript,
+  renderPurchaseWelcomeMessage,
+} from './storeSuite.ts';
+import type { TranscriptMessageLike } from './storeSuite.ts';
+import {
+  MAX_PROMO_CODES_PER_GUILD,
+  applyPromoCodeToInvoice,
+  awardLoyaltyForPaidInvoice,
+  buildLoyaltyTopEmbed,
+  buildPromoCardEmbed,
+  ensurePromoConfig,
+  getTierEmoji,
+  isValidPromoCodeFormat,
+  normalizePromoCode,
+  renderFollowUpMessage,
+  resolveCustomerTier,
+} from './promo.ts';
 
 interface RuntimeContext {
   getStore: () => PersistedStore;
@@ -959,6 +987,9 @@ async function approveInvoicePayment(params: {
               [
                 `**Barang:** ${inv.product}`,
                 ...(sellerLabel ? [`**Penanggung Jawab:** ${sellerLabel}`] : []),
+                ...(inv.appliedPromoCode
+                  ? [`**Kode Promo:** \`${inv.appliedPromoCode}\` (-${formatRupiah(inv.discountAmount ?? 0)})`]
+                  : []),
                 `**Harga:** ${inv.amount > 0 ? formatRupiah(inv.amount) : 'Sesuai Order'}`,
                 '**Status:** Berhasil (ACC)',
                 `**Disetujui oleh:** <@${approverId}>`,
@@ -1014,6 +1045,73 @@ async function approveInvoicePayment(params: {
     }).catch(() => undefined);
   }
 
+  // Isolated post-ACC retention side effects: loyalty points, VIP role reward, and follow-up DM.
+  // Wrapped in try/catch so promo/loyalty errors can never block or roll back payment ACC.
+  try {
+    const promoCfg = ensurePromoConfig(gData);
+    let buyerTag: string | undefined;
+    let buyerMember: GuildMember | null = null;
+    if (buyerId && typeof guild.members?.fetch === 'function') {
+      try {
+        buyerMember = await guild.members.fetch(buyerId);
+        buyerTag = buyerMember.user?.tag;
+      } catch {
+        buyerMember = null;
+      }
+    }
+
+    const loyalty = awardLoyaltyForPaidInvoice(gData, inv, buyerTag);
+    if (loyalty.shouldGrantVipRole && promoCfg.rewardRoleId && buyerId && buyerMember) {
+      try {
+        await buyerMember.roles.add(promoCfg.rewardRoleId, 'Reward Pelanggan Setia VIP');
+        if (loyalty.profile) {
+          loyalty.profile.vipGranted = true;
+        }
+        ctx.pushLog(
+          'system',
+          `Role VIP diberikan otomatis ke pelanggan`,
+          `${buyerTag ?? buyerId} · total ${formatRupiah(loyalty.profile?.totalSpent ?? inv.amount)}`
+        );
+      } catch {
+        // Non-blocking: role hierarchy or missing Manage Roles permission must not fail ACC.
+      }
+    }
+
+    if (loyalty.awarded) {
+      saveStore(store);
+    }
+
+    if (
+      loyalty.awarded &&
+      promoCfg.followUpEnabled &&
+      buyerId &&
+      typeof client.users?.fetch === 'function'
+    ) {
+      const now = Date.now();
+      const nextPromo = (gData.promoCodes ?? []).find(
+        (p) =>
+          p.active &&
+          (p.expiresAt === null || p.expiresAt > now) &&
+          (p.maxUses === 0 || p.usedCount < p.maxUses)
+      );
+      const dmText = renderFollowUpMessage(promoCfg.followUpMessage, {
+        serverName: guild.name,
+        product: inv.product,
+        ticketCode: inv.ticketCode,
+        pointsEarned: loyalty.pointsEarned,
+        totalPoints: loyalty.profile?.points ?? loyalty.pointsEarned,
+        tier: loyalty.tier,
+        activePromoCode: nextPromo?.code,
+      });
+      client.users
+        .fetch(buyerId)
+        .then((u) => u.send({ content: dmText, allowedMentions: { parse: [] } }))
+        .catch(() => undefined);
+    }
+  } catch {
+    // Keep ACC flow strictly isolated from promo/retention failures.
+  }
+
   const roleLabel = isSellerOnly ? 'Penanggung Jawab' : 'Admin';
   ctx.pushLog(
     'payment',
@@ -1025,6 +1123,35 @@ async function approveInvoicePayment(params: {
     content: `✅ Produk / Pembayaran Berhasil di-ACC!\n\nTerima kasih telah berbelanja di Linux Store ♡\n\nPesanan **${inv.product}** (#${inv.ticketCode}) telah dikonfirmasi oleh <@${approverId}> (**${roleLabel}**). Silakan tekan **Close Ticket** jika pesanan sudah selesai.`,
     closeRow,
   };
+}
+
+async function sendVouchPromptIfNeeded(
+  channel: unknown,
+  gData: GuildViennaData,
+  inv: QrisInvoice
+): Promise<void> {
+  if (!channel || typeof channel !== 'object') return;
+  const ch = channel as { isTextBased?: () => boolean; send?: (payload: Record<string, unknown>) => Promise<unknown> };
+  if (typeof ch.send !== 'function') return;
+  if (ch.isTextBased && !ch.isTextBased()) return;
+  const alreadyVouched = (gData.vouches ?? []).some((v) => v.invoiceId === inv.id);
+  if (alreadyVouched) return;
+  const buyerId = inv.buyerId ?? inv.submittedById;
+  const buyerMention = buyerId ? `<@${buyerId}>` : 'kakak';
+  const embed = new EmbedBuilder()
+    .setColor(0x6366f1)
+    .setTitle('⭐ Kasih Rating & Testimoni Yuk!')
+    .setDescription(
+      `Halo ${buyerMention}! Bagaimana pengalaman belanja **${inv.product}** (#${inv.ticketCode})?\nKlik tombol bintang **1–5** di bawah untuk memberikan penilaian & ulasan singkat.`
+    )
+    .setFooter({ text: 'Testimoni otomatis masuk ke channel testimoni toko.' });
+  await ch
+    .send({
+      embeds: [embed],
+      components: [buildVouchPromptRow(inv.id)],
+      allowedMentions: { users: buyerId ? [buyerId] : [], parse: [] },
+    })
+    .catch(() => undefined);
 }
 
 export function buildManualProductCardPayload(params: {
@@ -1368,16 +1495,172 @@ export async function buildQrisCardMessagePayload(params: {
   return { card, files, hasImage: Boolean(qrisAttachmentUrl), qrisSource: qrisConfig.source };
 }
 
+function findInvoiceForChannelInteraction(
+  gData: GuildViennaData,
+  invoiceId: string,
+  channelId: string,
+  preferredStatuses: Array<QrisInvoice['status']>
+): QrisInvoice | undefined {
+  const exact = invoiceId ? gData.invoices.find((i) => i.id === invoiceId) : undefined;
+  if (exact) return exact;
+  if (!channelId) return undefined;
+  for (const st of preferredStatuses) {
+    const byStatus = gData.invoices.find((i) => i.channelId === channelId && i.status === st);
+    if (byStatus) return byStatus;
+  }
+  return gData.invoices.find((i) => i.channelId === channelId);
+}
+
+async function submitProofImageForInvoice(params: {
+  store: PersistedStore;
+  inv: QrisInvoice;
+  submitterId: string;
+  submitterTag: string;
+  proofUrl: string;
+  replyFn: (payload: { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] }) => Promise<{ id: string }>;
+  ctx: RuntimeContext;
+}): Promise<void> {
+  const { store, inv, submitterId, submitterTag, proofUrl, replyFn, ctx } = params;
+  inv.proofUrl = proofUrl;
+  inv.submittedById = submitterId;
+  inv.status = 'pending';
+  inv.updatedAt = Date.now();
+
+  const sellerFieldLabel = formatSellerMentionOrName(inv.sellerName, inv.sellerUserId);
+  const reviewEmbed = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle(`Bukti Pembayaran • #${inv.ticketCode}`)
+    .addFields(
+      { name: 'Pembeli', value: `<@${submitterId}>`, inline: true },
+      { name: 'Produk', value: inv.product, inline: true },
+      { name: 'Nominal', value: inv.amount > 0 ? formatRupiah(inv.amount) : 'Sesuai Order', inline: true },
+      ...(sellerFieldLabel ? [{ name: 'Penanggung Jawab', value: sellerFieldLabel, inline: true }] : [])
+    )
+    .setImage(proofUrl)
+    .setFooter({ text: 'Penanggung Jawab / Admin: tekan tombol ACC Produk atau Deny Payment di bawah' })
+    .setTimestamp();
+
+  const reviewActionRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`vienna_qris_acc:${inv.id}`)
+      .setLabel('ACC Produk')
+      .setEmoji('✅')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`vienna_qris_deny:${inv.id}`)
+      .setLabel('Deny Payment')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId(`vienna_ticket_close:${inv.ticketCode}`)
+      .setLabel('Close Ticket')
+      .setEmoji('🔒')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  const reviewMsg = await replyFn({ embeds: [reviewEmbed], components: [reviewActionRow] });
+  inv.reviewMessageId = reviewMsg.id;
+  saveStore(store);
+  ctx.pushLog('payment', `Bukti QRIS dikirim (#${inv.ticketCode})`, `${submitterTag} · ${formatRupiah(inv.amount)}`);
+}
+
+interface QrisChannelLike {
+  id: string;
+  send: (payload: Record<string, unknown>) => Promise<{ id: string; createdTimestamp?: number }>;
+  messages?: {
+    fetch?: (opts: { limit: number }) => Promise<
+      Map<
+        string,
+        {
+          id: string;
+          author?: { id?: string };
+          createdTimestamp?: number;
+          components?: unknown[];
+          embeds?: unknown[];
+          delete?: () => Promise<unknown>;
+        }
+      > | {
+        values: () => IterableIterator<{
+          id: string;
+          author?: { id?: string };
+          createdTimestamp?: number;
+          components?: unknown[];
+          embeds?: unknown[];
+          delete?: () => Promise<unknown>;
+        }>;
+      }
+    >;
+  };
+}
+
+export function isQrisCardMessage(msg: { components?: unknown[]; embeds?: unknown[] }): boolean {
+  try {
+    const raw = JSON.stringify({ components: msg.components ?? [], embeds: msg.embeds ?? [] });
+    return raw.includes('QRIS PAYMENT') && raw.includes('vienna_qris_acc:');
+  } catch {
+    return false;
+  }
+}
+
+export async function cleanupDuplicateQrisMessages(params: {
+  channel: QrisChannelLike;
+  botUserId: string;
+  referenceTimestamp: number;
+  windowMs?: number;
+  onKeptId?: (keptMessageId: string) => void;
+  pushLog?: RuntimeContext['pushLog'];
+}): Promise<string[]> {
+  const { channel, botUserId, referenceTimestamp, windowMs = 15_000, onKeptId, pushLog } = params;
+  if (!botUserId || typeof channel.messages?.fetch !== 'function') return [];
+  try {
+    const fetched = await channel.messages.fetch({ limit: 8 });
+    const list = Array.from(fetched.values()).filter((m) => {
+      if (!m || !m.id || m.author?.id !== botUserId) return false;
+      if (!isQrisCardMessage(m)) return false;
+      const ts = m.createdTimestamp ?? 0;
+      return ts === 0 || Math.abs(ts - referenceTimestamp) <= windowMs;
+    });
+    if (list.length <= 1) return [];
+    // Deterministic tie-breaker across instances: keep the smallest Discord snowflake ID.
+    list.sort((a, b) => {
+      try {
+        const ba = BigInt(a.id);
+        const bb = BigInt(b.id);
+        return ba < bb ? -1 : ba > bb ? 1 : 0;
+      } catch {
+        return a.id.localeCompare(b.id);
+      }
+    });
+    const kept = list[0];
+    const deletedIds: string[] = [];
+    for (const dup of list.slice(1)) {
+      if (typeof dup.delete === 'function') {
+        await dup.delete().catch(() => undefined);
+      }
+      deletedIds.push(dup.id);
+    }
+    if (kept && onKeptId) {
+      onKeptId(kept.id);
+    }
+    if (deletedIds.length > 0 && pushLog) {
+      pushLog('payment', `QRIS duplikat otomatis dihapus (${deletedIds.length})`, `Channel ${channel.id}`);
+    }
+    return deletedIds;
+  } catch {
+    return [];
+  }
+}
+
 async function sendOrCreateQrisForChannel(params: {
   guild: Guild;
   store: PersistedStore;
   gData: GuildViennaData;
-  channel: { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> };
+  channel: QrisChannelLike;
   userId: string;
+  botUserId?: string;
   preferredInvoiceId?: string;
   ctx: RuntimeContext;
 }): Promise<{ invoice: QrisInvoice; deduplicated: boolean }> {
-  const { guild, store, gData, channel, userId, preferredInvoiceId, ctx } = params;
+  const { guild, store, gData, channel, userId, botUserId, preferredInvoiceId, ctx } = params;
   const activeTicket = gData.activeTickets.find((t) => t.channelId === channel.id);
 
   // Prevent duplicate QRIS cards from rapid double-clicks or simultaneous button + chat triggers.
@@ -1396,6 +1679,27 @@ async function sendOrCreateQrisForChannel(params: {
     const lastSent = recentQrisSentAt.get(channel.id);
     if (lastSent && lastSent.invoiceId === inv.id && Date.now() - lastSent.sentAt < 8000) {
       return { invoice: inv, deduplicated: true };
+    }
+  }
+
+  // Cross-instance pre-send guard: skip sending if this bot already posted a QRIS card in Discord within 12s.
+  if (botUserId && typeof channel.messages?.fetch === 'function') {
+    try {
+      const recent = await channel.messages.fetch({ limit: 6 });
+      const nowMs = Date.now();
+      const recentQrisMsg = Array.from(recent.values()).find(
+        (m) =>
+          m?.author?.id === botUserId &&
+          isQrisCardMessage(m) &&
+          typeof m.createdTimestamp === 'number' &&
+          nowMs - m.createdTimestamp < 12_000
+      );
+      if (recentQrisMsg && inv) {
+        recentQrisSentAt.set(channel.id, { invoiceId: inv.id, sentAt: nowMs });
+        return { invoice: inv, deduplicated: true };
+      }
+    } catch {
+      // Ignore fetch errors and proceed with local send guard
     }
   }
 
@@ -1439,9 +1743,11 @@ async function sendOrCreateQrisForChannel(params: {
       flags: MessageFlags.IsComponentsV2,
       allowedMentions: { parse: [] },
     });
-    inv.invoiceMessageId = sent.id;
-    inv.updatedAt = Date.now();
-    recentQrisSentAt.set(channel.id, { invoiceId: inv.id, sentAt: Date.now() });
+    const targetInv = inv;
+    targetInv.invoiceMessageId = sent.id;
+    targetInv.updatedAt = Date.now();
+    const sentTs = sent.createdTimestamp ?? Date.now();
+    recentQrisSentAt.set(channel.id, { invoiceId: targetInv.id, sentAt: Date.now() });
     if (recentQrisSentAt.size > 500) {
       const cutoff = Date.now() - 60_000;
       for (const [chKey, entry] of recentQrisSentAt.entries()) {
@@ -1449,6 +1755,25 @@ async function sendOrCreateQrisForChannel(params: {
       }
     }
     saveStore(store);
+
+    // Deterministic post-send sweep in case two instances raced at the exact same millisecond.
+    if (botUserId && typeof channel.messages?.fetch === 'function') {
+      setTimeout(() => {
+        void cleanupDuplicateQrisMessages({
+          channel,
+          botUserId,
+          referenceTimestamp: sentTs,
+          onKeptId: (keptId) => {
+            if (targetInv.invoiceMessageId !== keptId) {
+              targetInv.invoiceMessageId = keptId;
+              saveStore(store);
+            }
+          },
+          pushLog: ctx.pushLog,
+        });
+      }, 1_500).unref?.();
+    }
+
     const sourceLabel =
       qrisSource === 'seller'
         ? ' (QRIS PJ)'
@@ -1457,10 +1782,10 @@ async function sendOrCreateQrisForChannel(params: {
           : '';
     ctx.pushLog(
       'payment',
-      `QRIS otomatis dikirim (#${inv.ticketCode})${sourceLabel}`,
-      `${inv.product} · ${formatRupiah(inv.amount)}`
+      `QRIS otomatis dikirim (#${targetInv.ticketCode})${sourceLabel}`,
+      `${targetInv.product} · ${formatRupiah(targetInv.amount)}`
     );
-    return inv;
+    return targetInv;
   };
 
   const promise = run();
@@ -2258,55 +2583,52 @@ export async function handleMessageCreate(
   const gData = ensureGuildData(store, message.guild.id);
   const member = message.member;
 
-  // 1. Check pending QRIS proof upload in this channel
+  // 1. Check pending or direct QRIS proof image upload in this channel
   const proofKey = `${message.channelId}:${message.author.id}`;
   const pendingProof = pendingProofUploads.get(proofKey);
-  if (pendingProof && message.attachments.size > 0) {
-    const firstAtt = message.attachments.first();
-    if (firstAtt && (firstAtt.contentType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(firstAtt.name))) {
-      const inv = gData.invoices.find((i) => i.id === pendingProof.invoiceId);
+  if (message.attachments.size > 0) {
+    const firstImageAtt = Array.from(message.attachments.values()).find(
+      (att) => att && (att.contentType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(att.name))
+    );
+    if (firstImageAtt) {
+      let inv: QrisInvoice | undefined;
+      if (pendingProof) {
+        inv =
+          gData.invoices.find((i) => i.id === pendingProof.invoiceId && i.status === 'unpaid') ??
+          gData.invoices.find((i) => i.channelId === message.channelId && i.status === 'unpaid');
+      } else {
+        const activeTicket = gData.activeTickets.find((t) => t.channelId === message.channelId);
+        const chName =
+          message.channel && 'name' in message.channel && typeof message.channel.name === 'string'
+            ? message.channel.name
+            : '';
+        const isPurchaseTicket = activeTicket?.type === 'purchase' || chName.startsWith('purchase-');
+        if (isPurchaseTicket) {
+          const openInv = gData.invoices.find(
+            (i) => i.channelId === message.channelId && i.status === 'unpaid'
+          );
+          if (openInv) {
+            const sellerRef = getEffectiveSellerRef(gData, activeTicket, openInv);
+            const isBuyer = !openInv.buyerId || openInv.buyerId === message.author.id;
+            const isStaff = isTicketSellerOrAdmin(member, sellerRef, gData);
+            if (isBuyer || !isStaff) {
+              inv = openInv;
+            }
+          }
+        }
+      }
+
       if (inv && inv.status === 'unpaid') {
-        inv.proofUrl = firstAtt.url;
-        inv.submittedById = message.author.id;
-        inv.status = 'pending';
-        inv.updatedAt = Date.now();
         pendingProofUploads.delete(proofKey);
-
-        const sellerFieldLabel = formatSellerMentionOrName(inv.sellerName, inv.sellerUserId);
-        const reviewEmbed = new EmbedBuilder()
-          .setColor(0xf59e0b)
-          .setTitle(`Bukti Pembayaran • #${inv.ticketCode}`)
-          .addFields(
-            { name: 'Pembeli', value: `<@${message.author.id}>`, inline: true },
-            { name: 'Produk', value: inv.product, inline: true },
-            { name: 'Nominal', value: formatRupiah(inv.amount), inline: true },
-            ...(sellerFieldLabel ? [{ name: 'Penanggung Jawab', value: sellerFieldLabel, inline: true }] : [])
-          )
-          .setImage(firstAtt.url)
-          .setFooter({ text: 'Penanggung Jawab / Admin: tekan tombol ACC Produk atau Deny Payment di bawah' })
-          .setTimestamp();
-
-        const reviewActionRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`vienna_qris_acc:${inv.id}`)
-            .setLabel('ACC Produk')
-            .setEmoji('✅')
-            .setStyle(ButtonStyle.Success),
-          new ButtonBuilder()
-            .setCustomId(`vienna_qris_deny:${inv.id}`)
-            .setLabel('Deny Payment')
-            .setStyle(ButtonStyle.Danger),
-          new ButtonBuilder()
-            .setCustomId(`vienna_ticket_close:${inv.ticketCode}`)
-            .setLabel('Close Ticket')
-            .setEmoji('🔒')
-            .setStyle(ButtonStyle.Secondary)
-        );
-
-        const reviewMsg = await message.reply({ embeds: [reviewEmbed], components: [reviewActionRow] });
-        inv.reviewMessageId = reviewMsg.id;
-        saveStore(store);
-        ctx.pushLog('payment', `Bukti QRIS dikirim (#${inv.ticketCode})`, `${message.author.tag} · ${formatRupiah(inv.amount)}`);
+        await submitProofImageForInvoice({
+          store,
+          inv,
+          submitterId: message.author.id,
+          submitterTag: message.author.tag,
+          proofUrl: firstImageAtt.url,
+          replyFn: (payload) => message.reply(payload),
+          ctx,
+        });
         return;
       }
     }
@@ -2421,8 +2743,9 @@ export async function handleMessageCreate(
       guild: message.guild,
       store,
       gData,
-      channel: message.channel as unknown as { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> },
+      channel: message.channel as unknown as QrisChannelLike,
       userId: message.author.id,
+      botUserId: client.user?.id,
       ctx,
     });
     return;
@@ -2455,7 +2778,6 @@ export async function handleMessageCreate(
       target.music247 = { enabled, voiceChannelId, textChannelId };
       saveStore(store);
     };
-    const savedMode247 = ensureGuildData(store, message.guild.id).music247?.enabled ?? true;
 
     if (trigger === 'join') {
       if (!userVoiceChannel || !isVoiceChannelValid(userVoiceChannel)) {
@@ -2472,13 +2794,15 @@ export async function handleMessageCreate(
           textChannelId: message.channelId,
           textChannel: message.channel,
           invitedByUserId: message.author.id,
-          mode247: savedMode247,
+          mode247: false,
+          autoStart247: false,
+          skipAutoStartTimer: true,
           onLog: (s, d) => ctx.pushLog('music', s, d),
           onMode247Change: makeOnMode247Change(message.guild.id),
         });
         await message
           .reply(
-            `🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>${savedMode247 ? ' (**Mode 24/7 aktif** — bot tidak ikut keluar walau pengundang keluar).' : '.'}`
+            `🎧 Berhasil bergabung ke <#${userVoiceChannel.id}>! Silakan putar lagu dengan \`${musicPrefixCmd.prefixUsed}play <judul/link>\` atau \`/play\`. (Ketik \`${musicPrefixCmd.prefixUsed}247 on\` jika ingin mode 24/7.)`
           )
           .catch(() => undefined);
       } catch (err) {
@@ -2529,7 +2853,7 @@ export async function handleMessageCreate(
           {
             textChannel: message.channel,
             invitedByUserId: message.author.id,
-            mode247: savedMode247,
+            mode247: false,
             suppressStartNotice: sameVoiceChat,
             onLog: (s, d) => ctx.pushLog('music', s, d),
             onMode247Change: makeOnMode247Change(message.guild.id),
@@ -3438,6 +3762,7 @@ export async function handleSlashCommand(
       components: [result.closeRow],
       allowedMentions: { parse: [] },
     });
+    await sendVouchPromptIfNeeded(interaction.channel, gData, inv);
     return;
   }
 
@@ -3821,7 +4146,6 @@ export async function handleSlashCommand(
       target.music247 = { enabled, voiceChannelId, textChannelId };
       saveStore(store);
     };
-    const savedMode247 = ensureGuildData(store, guild.id).music247?.enabled ?? true;
 
     if (interaction.commandName === 'join') {
       const chosen = interaction.options.getChannel('channel');
@@ -3842,12 +4166,14 @@ export async function handleSlashCommand(
           textChannelId: interaction.channelId,
           textChannel: interaction.channel,
           invitedByUserId: interaction.user.id,
-          mode247: savedMode247,
+          mode247: false,
+          autoStart247: false,
+          skipAutoStartTimer: true,
           onLog: (s, d) => ctx.pushLog('music', s, d),
           onMode247Change,
         });
         await interaction.editReply(
-          `🎧 Berhasil masuk ke voice channel <#${targetVc.id}>!${savedMode247 ? ' **Mode 24/7 aktif** (tidak ikut keluar saat pengundang keluar).' : ''} Gunakan \`/play <link/judul>\` atau \`/247 on\` untuk mulai memutar lagu.`
+          `🎧 Berhasil masuk ke voice channel <#${targetVc.id}>! Silakan putar lagu dengan \`g!play <judul/link>\` atau \`/play\`.`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal masuk ke voice channel.';
@@ -3897,7 +4223,7 @@ export async function handleSlashCommand(
         const { session, added, startedNow, playError } = await enqueueAndPlayTracks(guild, targetVc, tracks, {
           textChannel: interaction.channel,
           invitedByUserId: interaction.user.id,
-          mode247: savedMode247,
+          mode247: false,
           suppressStartNotice: interaction.channelId === targetVc.id,
           onLog: (s, d) => ctx.pushLog('music', s, d),
           onMode247Change,
@@ -4010,6 +4336,322 @@ export async function handleSlashCommand(
       return;
     }
   }
+
+  if (interaction.commandName === 'rekap') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({
+        content: 'Hanya Admin bot yang dapat melihat rekap omset toko.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const storeStatus = ensureStoreStatus(gData);
+    const summary = computeSalesSummary(gData.invoices);
+    const embed = buildSalesSummaryEmbed(summary, guild.name, storeStatus.isOpen);
+    await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'toko') {
+    const sub = interaction.options.getSubcommand(true);
+    const storeStatus = ensureStoreStatus(gData);
+    if (sub === 'status') {
+      const statusText = storeStatus.isOpen ? '🟢 **BUKA**' : '🔴 **TUTUP**';
+      const detail = !storeStatus.isOpen && storeStatus.closedMessage ? `\n\n${storeStatus.closedMessage}` : '';
+      await interaction.reply({
+        content: `Status Toko **${guild.name}**: ${statusText}${detail}`,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({
+        content: 'Hanya Admin bot yang dapat mengubah status buka/tutup toko.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const nextOpen = sub === 'buka';
+    const customMsg = (interaction.options.getString('pesan') ?? '').trim();
+    storeStatus.isOpen = nextOpen;
+    if (!nextOpen && customMsg) {
+      storeStatus.closedMessage = customMsg.slice(0, 600);
+    }
+    storeStatus.updatedAt = Date.now();
+    storeStatus.updatedBy = interaction.user.tag;
+    saveStore(store);
+
+    if (storeStatus.statusChannelId) {
+      const targetName = nextOpen
+        ? (storeStatus.openChannelName || '🟢・toko-buka')
+        : (storeStatus.closedChannelName || '🔴・toko-tutup');
+      try {
+        const statusCh = await guild.channels.fetch(storeStatus.statusChannelId);
+        if (statusCh && 'setName' in statusCh && typeof statusCh.setName === 'function') {
+          await statusCh.setName(targetName, `Status toko diubah oleh ${interaction.user.tag}`);
+        }
+      } catch {
+        // Ignore rename failure (rate limit / permissions)
+      }
+    }
+
+    if (storeStatus.announceChannelId) {
+      try {
+        const annCh = await guild.channels.fetch(storeStatus.announceChannelId);
+        if (annCh && annCh.isTextBased() && 'send' in annCh) {
+          const annEmbed = new EmbedBuilder()
+            .setColor(nextOpen ? 0x16a34a : 0xef4444)
+            .setTitle(nextOpen ? '🟢 TOKO RESMI BUKA' : '🔴 TOKO SEMENTARA TUTUP')
+            .setDescription(
+              nextOpen
+                ? 'Halo semuanya! Toko sudah **BUKA** dan siap menerima pesanan. Silakan buat tiket pembelian ya!'
+                : storeStatus.closedMessage || 'Toko sedang tutup sementara. Pesanan yang masuk akan diproses saat buka kembali.'
+            )
+            .setFooter({ text: `${guild.name} • Diperbarui oleh ${interaction.user.username}` })
+            .setTimestamp();
+          await annCh.send({ embeds: [annEmbed], allowedMentions: { parse: [] } });
+        }
+      } catch {
+        // Ignore announcement post error
+      }
+    }
+
+    ctx.pushLog(
+      'system',
+      `Status toko diubah menjadi ${nextOpen ? 'BUKA' : 'TUTUP'}`,
+      `${guild.name} · oleh ${interaction.user.tag}`
+    );
+    await interaction.reply({
+      content: nextOpen
+        ? '🟢 Status toko berhasil diubah menjadi **BUKA**.'
+        : `🔴 Status toko berhasil diubah menjadi **TUTUP**.\nPesan tutup: ${storeStatus.closedMessage}`,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'promo') {
+    const sub = interaction.options.getSubcommand(true);
+    if (!gData.promoCodes) gData.promoCodes = [];
+    const now = Date.now();
+
+    if (sub === 'list') {
+      const activePromos = gData.promoCodes.filter(
+        (p) =>
+          p.active &&
+          (p.expiresAt === null || p.expiresAt > now) &&
+          (p.maxUses === 0 || p.usedCount < p.maxUses)
+      );
+      if (activePromos.length === 0) {
+        await interaction.reply({
+          content: 'Saat ini belum ada kode promo aktif.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const lines = activePromos.slice(0, 15).map((p) => {
+        const disc =
+          p.discountType === 'percent' ? `${p.discountValue}%` : formatRupiah(p.discountValue);
+        const min = p.minOrder > 0 ? ` · min ${formatRupiah(p.minOrder)}` : '';
+        const quota = p.maxUses > 0 ? ` · sisa ${Math.max(0, p.maxUses - p.usedCount)}` : '';
+        const exp = p.expiresAt ? ` · s/d <t:${Math.floor(p.expiresAt / 1000)}:R>` : '';
+        return `• **\`${p.code}\`** — Diskon **${disc}**${min}${quota}${exp}`;
+      });
+      const embed = new EmbedBuilder()
+        .setColor(0xec4899)
+        .setTitle(`🎁 Kode Promo Aktif • ${guild.name}`)
+        .setDescription(lines.join('\n'))
+        .setFooter({ text: 'Gunakan /promo pakai <kode> di dalam tiket pembelian.' });
+      await interaction.reply({
+        embeds: [embed],
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (sub === 'pakai') {
+      const rawCode = interaction.options.getString('kode', true);
+      const inv = [...gData.invoices]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .find(
+          (i) =>
+            i.channelId === interaction.channelId &&
+            (i.status === 'unpaid' || i.status === 'pending')
+        );
+      if (!inv) {
+        await interaction.reply({
+          content: 'Tidak ditemukan invoice aktif (`unpaid`/`pending`) di channel ini. Jalankan perintah ini di dalam tiket pembelian setelah invoice dibuat.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const ticket = gData.activeTickets.find((t) => t.channelId === interaction.channelId);
+      const isAuthorized =
+        isBotModerator(member, gData) ||
+        inv.buyerId === interaction.user.id ||
+        inv.submittedById === interaction.user.id ||
+        inv.sellerUserId === interaction.user.id ||
+        ticket?.userId === interaction.user.id;
+      if (!isAuthorized) {
+        await interaction.reply({
+          content: 'Hanya pembeli, penanggung jawab, atau Admin/Moderator yang dapat menerapkan promo pada invoice ini.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const applied = applyPromoCodeToInvoice(gData, rawCode, inv, now);
+      if (!applied.ok) {
+        await interaction.reply({
+          content: `❌ ${applied.reason}`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      saveStore(store);
+      ctx.pushLog(
+        'payment',
+        `Kode promo ${applied.promo.code} dipakai (#${inv.ticketCode})`,
+        `${interaction.user.tag} · ${formatRupiah(applied.originalAmount)} → ${formatRupiah(applied.finalAmount)}`
+      );
+      await interaction.reply({
+        content: [
+          `🎉 Kode promo **\`${applied.promo.code}\`** berhasil diterapkan pada invoice **#${inv.ticketCode}**!`,
+          `• Harga Awal: ~~${formatRupiah(applied.originalAmount)}~~`,
+          `• Potongan: **-${formatRupiah(applied.discountAmount)}**`,
+          `• Total Bayar Baru: **${formatRupiah(applied.finalAmount)}**`,
+          '',
+          '_Silakan transfer sesuai **Total Bayar Baru** di atas._',
+        ].join('\n'),
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({
+        content: 'Hanya Admin bot yang dapat membuat atau menghapus kode promo.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'buat') {
+      if (gData.promoCodes.length >= MAX_PROMO_CODES_PER_GUILD) {
+        await interaction.reply({
+          content: `Batas maksimal ${MAX_PROMO_CODES_PER_GUILD} kode promo per server sudah tercapai. Hapus kode lama terlebih dahulu.`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const code = normalizePromoCode(interaction.options.getString('kode', true));
+      if (!isValidPromoCodeFormat(code)) {
+        await interaction.reply({
+          content: 'Format kode promo tidak valid. Gunakan 3–24 karakter huruf, angka, `_`, atau `-`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      if (gData.promoCodes.some((p) => p.code === code)) {
+        await interaction.reply({
+          content: `Kode promo **\`${code}\`** sudah ada.`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const tipe = interaction.options.getString('tipe', true) === 'percent' ? 'percent' : 'fixed';
+      const rawValue = interaction.options.getInteger('nilai', true);
+      if (tipe === 'percent' && (rawValue < 1 || rawValue > 95)) {
+        await interaction.reply({
+          content: 'Diskon persen harus di antara 1% hingga 95%.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const minOrder = Math.max(0, interaction.options.getInteger('min_belanja') ?? 0);
+      const maxUses = Math.max(0, interaction.options.getInteger('kuota') ?? 0);
+      const daysValid = interaction.options.getInteger('hari_berlaku');
+      const promo: PromoCode = {
+        code,
+        discountType: tipe,
+        discountValue: rawValue,
+        minOrder,
+        maxUses,
+        usedCount: 0,
+        expiresAt: daysValid && daysValid > 0 ? now + daysValid * 86_400_000 : null,
+        active: true,
+        createdAt: now,
+        createdBy: interaction.user.tag,
+      };
+      gData.promoCodes.unshift(promo);
+      saveStore(store);
+      ctx.pushLog('system', `Kode promo baru dibuat: ${promo.code}`, `${guild.name} · oleh ${interaction.user.tag}`);
+      await interaction.reply({
+        content: `✅ Kode promo **\`${promo.code}\`** berhasil dibuat!`,
+        embeds: [buildPromoCardEmbed(promo, guild.name)],
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (sub === 'hapus') {
+      const code = normalizePromoCode(interaction.options.getString('kode', true));
+      const before = gData.promoCodes.length;
+      gData.promoCodes = gData.promoCodes.filter((p) => p.code !== code);
+      if (gData.promoCodes.length === before) {
+        await interaction.reply({
+          content: `Kode promo **\`${code}\`** tidak ditemukan.`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      saveStore(store);
+      ctx.pushLog('system', `Kode promo dihapus: ${code}`, `${guild.name} · oleh ${interaction.user.tag}`);
+      await interaction.reply({
+        content: `🗑️ Kode promo **\`${code}\`** telah dihapus.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+  }
+
+  if (interaction.commandName === 'poin') {
+    const sub = interaction.options.getSubcommand(true);
+    const promoCfg = ensurePromoConfig(gData);
+    if (sub === 'top') {
+      const embed = buildLoyaltyTopEmbed(gData.customerProfiles, promoCfg, guild.name);
+      await interaction.reply({ embeds: [embed], allowedMentions: { parse: [] } });
+      return;
+    }
+    const target = interaction.options.getUser('user') ?? interaction.user;
+    const profile = gData.customerProfiles?.[target.id];
+    const totalSpent = profile?.totalSpent ?? 0;
+    const tier = resolveCustomerTier(totalSpent, promoCfg);
+    const embed = new EmbedBuilder()
+      .setColor(0xf59e0b)
+      .setTitle(`${getTierEmoji(tier)} Poin Loyalitas • ${target.username}`)
+      .addFields(
+        { name: 'Tier', value: `${getTierEmoji(tier)} **${tier}**`, inline: true },
+        { name: 'Poin', value: `**${profile?.points ?? 0} poin**`, inline: true },
+        { name: 'Transaksi ACC', value: `${profile?.paidCount ?? 0}x`, inline: true },
+        { name: 'Total Belanja', value: formatRupiah(totalSpent), inline: true },
+        {
+          name: 'Status VIP',
+          value: profile?.vipGranted ? '✅ Role VIP Aktif' : 'Belum tercapai',
+          inline: true,
+        }
+      )
+      .setFooter({ text: `Rp ${promoCfg.pointsPerRupiah.toLocaleString('id-ID')} = 1 poin loyalitas` });
+    await interaction.reply({
+      embeds: [embed],
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
 }
 
 export async function handleButton(
@@ -4027,6 +4669,51 @@ export async function handleButton(
     rawMember && 'roles' in rawMember && rawMember.roles && 'cache' in (rawMember.roles as unknown as Record<string, unknown>)
       ? rawMember
       : cachedMember ?? rawMember;
+
+  if (interaction.customId.startsWith('vouch_rate:')) {
+    const [, invoiceId = '', ratingRaw = '5'] = interaction.customId.split(':');
+    const rating = Math.max(1, Math.min(5, Number.parseInt(ratingRaw, 10) || 5));
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    if (!inv || inv.status !== 'paid') {
+      await interaction.reply({
+        content: 'Invoice belum di-ACC atau sudah tidak tersedia untuk testimoni.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const existingVouch = (gData.vouches ?? []).find((v) => v.invoiceId === inv.id);
+    if (existingVouch) {
+      await interaction.reply({
+        content: `Terima kasih! Kamu sudah mengirim testimoni (${existingVouch.rating}/5 ⭐) untuk transaksi **#${inv.ticketCode}**.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const ownerId = inv.buyerId ?? inv.submittedById;
+    if (ownerId && ownerId !== interaction.user.id && !isBotAdmin(member, gData)) {
+      await interaction.reply({
+        content: 'Tombol testimoni ini khusus pembeli pada tiket tersebut.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const modal = new ModalBuilder()
+      .setCustomId(`vouch_modal:${inv.id}:${rating}`)
+      .setTitle(`Testimoni ${rating}/5 Bintang (#${inv.ticketCode})`);
+    modal.addComponents(
+      new ActionRowBuilder<TextInputBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId('review_text')
+          .setLabel('Ulasan singkat (opsional)')
+          .setPlaceholder('Contoh: Proses cepat, ramah, dan terpercaya!')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(false)
+          .setMaxLength(500)
+      )
+    );
+    await interaction.showModal(modal);
+    return;
+  }
 
   if (interaction.customId.startsWith('music:')) {
     const action = interaction.customId.slice('music:'.length);
@@ -4128,9 +4815,40 @@ export async function handleButton(
         );
       } else {
         await targetMember.roles.add(role.id, 'Self-role button toggle');
+        let removedNotice = '';
+        const removeRoleId = (gData.rolePanelRemoveMap?.[role.id] ?? '').trim();
+        if (removeRoleId && removeRoleId !== role.id && /^\d{17,22}$/.test(removeRoleId)) {
+          const removeRole =
+            interaction.guild.roles.cache.get(removeRoleId) ??
+            (await interaction.guild.roles.fetch(removeRoleId).catch(() => null));
+          const hasRemoveRole =
+            targetMember.roles && 'cache' in targetMember.roles
+              ? targetMember.roles.cache.has(removeRoleId)
+              : false;
+          if (hasRemoveRole) {
+            try {
+              if (
+                botMember &&
+                removeRole &&
+                botMember.roles.highest.position <= removeRole.position
+              ) {
+                removedNotice = ` (Catatan: role **@${removeRole.name}** belum bisa dicabut karena posisi role bot berada di bawahnya.)`;
+              } else {
+                await targetMember.roles.remove(removeRoleId, 'Self-role auto-remove');
+                removedNotice = removeRole
+                  ? ` Role **@${removeRole.name}** otomatis dicabut.`
+                  : ` Role <@&${removeRoleId}> otomatis dicabut.`;
+              }
+            } catch {
+              removedNotice = removeRole
+                ? ` (Gagal mencabut role **@${removeRole.name}**, cek posisi role bot.)`
+                : ` (Gagal mencabut role <@&${removeRoleId}>, cek posisi role bot.)`;
+            }
+          }
+        }
         await replyOrEditSafe(
           interaction,
-          { content: `✅ Role **@${role.name}** berhasil diberikan!`, flags: MessageFlags.Ephemeral },
+          { content: `✅ Role **@${role.name}** berhasil diberikan!${removedNotice}`, flags: MessageFlags.Ephemeral },
           deferred
         );
       }
@@ -4472,6 +5190,37 @@ export async function handleButton(
       newInv.invoiceMessageId = sentWelcome.id;
       saveStore(store);
 
+      const storeStatus = ensureStoreStatus(gData);
+      if (gData.ticket.purchaseWelcomeEnabled !== false) {
+        const sellerLabel = resolvedSeller.userId
+          ? `<@${resolvedSeller.userId}>`
+          : resolvedSeller.displayName || 'Admin / Penjual';
+        const autoWelcomeText = renderPurchaseWelcomeMessage(gData.ticket.purchaseWelcomeMessage, {
+          userId: interaction.user.id,
+          ticketCode: code,
+          productName,
+          sellerLabel,
+          isOpen: storeStatus.isOpen,
+        });
+        const extraClosedNote =
+          !storeStatus.isOpen && storeStatus.closedMessage?.trim()
+            ? `\n\n${storeStatus.closedMessage.trim()}`
+            : '';
+        await ticketChannel
+          .send({
+            content: `${autoWelcomeText}${extraClosedNote}`,
+            allowedMentions: { users: mentionUsers, parse: [] },
+          })
+          .catch(() => undefined);
+      } else if (!storeStatus.isOpen && storeStatus.closedMessage?.trim()) {
+        await ticketChannel
+          .send({
+            content: storeStatus.closedMessage.trim(),
+            allowedMentions: { users: [interaction.user.id], parse: [] },
+          })
+          .catch(() => undefined);
+      }
+
       const sellerLogDetail = resolvedSeller.displayName ? ` · PJ: ${resolvedSeller.displayName}` : '';
       ctx.pushLog(
         'ticket',
@@ -4563,8 +5312,9 @@ export async function handleButton(
       guild,
       store,
       gData,
-      channel: ch as unknown as { id: string; send: (payload: Record<string, unknown>) => Promise<{ id: string }> },
+      channel: ch as unknown as QrisChannelLike,
       userId: interaction.user.id,
+      botUserId: client.user?.id,
       preferredInvoiceId: invoiceId,
       ctx,
     });
@@ -4613,10 +5363,98 @@ export async function handleButton(
       if (closeClaim === 'claimed_by_other') {
         return;
       }
+
+      // Archive ticket chat transcript before deleting the channel
+      const closedAt = Date.now();
+      const chLike = interaction.channel as {
+        name?: string;
+        messages?: { fetch: (opts: { limit: number }) => Promise<{ values: () => Iterable<TranscriptMessageLike> }> };
+      } | null;
+      let transcriptMessages: TranscriptMessageLike[] = [];
+      if (chLike?.messages && typeof chLike.messages.fetch === 'function') {
+        try {
+          const fetched = await chLike.messages.fetch({ limit: 100 });
+          transcriptMessages = Array.from(fetched.values());
+        } catch {
+          transcriptMessages = [];
+        }
+      }
+      const ticketBuyerId = activeTicket?.userId ?? ticketInvoice?.buyerId ?? ticketInvoice?.submittedById ?? undefined;
+      const ticketType = activeTicket?.type ?? 'purchase';
+      const channelName = chLike?.name ?? `ticket-${code}`;
+      const formatted = formatTicketTranscript({
+        guildName: guild.name,
+        channelName,
+        ticketCode: code || 'ticket',
+        ticketType,
+        buyerId: ticketBuyerId ?? undefined,
+        closedByTag: interaction.user.tag,
+        messages: transcriptMessages,
+        closedAt,
+      });
+      const transcriptEntry: TranscriptEntry = {
+        id: crypto.randomUUID().slice(0, 8),
+        ticketCode: code || 'ticket',
+        ticketType,
+        userId: ticketBuyerId ?? undefined,
+        channelId: interaction.channelId,
+        closedByTag: interaction.user.tag,
+        messageCount: formatted.messageCount,
+        fileName: formatted.fileName,
+        content: formatted.content,
+        createdAt: closedAt,
+      };
+      gData.transcripts = [transcriptEntry, ...(gData.transcripts ?? [])].slice(0, MAX_TRANSCRIPTS_PER_GUILD);
+
+      const transcriptAttachment = new AttachmentBuilder(Buffer.from(formatted.content, 'utf8'), {
+        name: formatted.fileName,
+      });
+      const transcriptEmbed = new EmbedBuilder()
+        .setColor(0x475569)
+        .setTitle(`🗂️ Transkrip Tiket #${transcriptEntry.ticketCode}`)
+        .addFields(
+          { name: 'Channel', value: `#${channelName}`, inline: true },
+          { name: 'Jenis', value: ticketType.toUpperCase(), inline: true },
+          { name: 'Jumlah Pesan', value: `${formatted.messageCount}`, inline: true },
+          { name: 'Pembeli', value: ticketBuyerId ? `<@${ticketBuyerId}>` : '-', inline: true },
+          { name: 'Ditutup oleh', value: `<@${interaction.user.id}>`, inline: true }
+        )
+        .setTimestamp(closedAt);
+
+      if (gData.ticket.transcriptChannelId) {
+        try {
+          const archCh = await guild.channels.fetch(gData.ticket.transcriptChannelId);
+          if (archCh && archCh.isTextBased() && 'send' in archCh) {
+            const sentArch = await archCh.send({
+              embeds: [transcriptEmbed],
+              files: [transcriptAttachment],
+              allowedMentions: { parse: [] },
+            });
+            transcriptEntry.postedChannelId = archCh.id;
+            if (sentArch && typeof sentArch === 'object' && 'id' in sentArch) {
+              transcriptEntry.postedMessageId = String((sentArch as { id: unknown }).id);
+            }
+          }
+        } catch {
+          // Ignore transcript channel send error
+        }
+      }
+      if (gData.ticket.dmTranscript !== false && ticketBuyerId && typeof client.users?.fetch === 'function') {
+        void client.users
+          .fetch(ticketBuyerId)
+          .then((u) =>
+            u.send({
+              content: `Transkrip tiket **#${transcriptEntry.ticketCode}** kamu di **${guild.name}**:`,
+              files: [new AttachmentBuilder(Buffer.from(formatted.content, 'utf8'), { name: formatted.fileName })],
+            })
+          )
+          .catch(() => undefined);
+      }
+
       gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
       saveStore(store);
-      ctx.pushLog('ticket', `Tiket #${code} ditutup`, `Oleh ${interaction.user.tag}`);
-      const closeMessage = 'Tiket ditutup dan channel akan dihapus dalam 3 detik...';
+      ctx.pushLog('ticket', `Tiket #${code} ditutup & transkrip disimpan (${formatted.messageCount} pesan)`, `Oleh ${interaction.user.tag}`);
+      const closeMessage = 'Tiket ditutup, transkrip diarsipkan, dan channel akan dihapus dalam 3 detik...';
       if (closeClaim === 'deferred') {
         await replyOrEditSafe(interaction, { content: closeMessage }, true);
       } else {
@@ -4637,7 +5475,7 @@ export async function handleButton(
   ) {
     const parts = interaction.customId.split(':');
     const invoiceId = parts[parts.length - 1] ?? '';
-    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    const inv = findInvoiceForChannelInteraction(gData, invoiceId, interaction.channelId, ['pending', 'unpaid']);
     const activeTicket = gData.activeTickets.find(
       (t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode)
     );
@@ -4705,18 +5543,111 @@ export async function handleButton(
   ) {
     const parts = interaction.customId.split(':');
     const invoiceId = parts[parts.length - 1] ?? '';
-    const inv = gData.invoices.find((i) => i.id === invoiceId);
-    if (!inv || inv.status !== 'unpaid') {
-      await interaction.reply({ content: 'Invoice ini sudah diproses atau tidak tersedia.', flags: MessageFlags.Ephemeral });
+    const isLegacyProof = interaction.customId.startsWith('payment:proof:');
+    const inv = isLegacyProof
+      ? gData.invoices.find((i) => i.id === invoiceId)
+      : findInvoiceForChannelInteraction(gData, invoiceId, interaction.channelId, ['unpaid', 'pending']);
+    if (!inv) {
+      await interaction.reply({
+        content: isLegacyProof
+          ? 'Invoice ini sudah diproses atau tidak tersedia.'
+          : 'Data invoice tidak ditemukan di tiket ini.',
+        flags: MessageFlags.Ephemeral,
+      });
       return;
     }
-    if (gData.ticket.memberRoleId && !memberHasRole(member, gData.ticket.memberRoleId) && !isBotAdmin(member, gData)) {
-      await interaction.reply({ content: 'Hanya member terverifikasi yang dapat mengirim bukti pembayaran.', flags: MessageFlags.Ephemeral });
+    if (inv.status === 'paid') {
+      await interaction.reply({ content: `Pembayaran **#${inv.ticketCode}** sudah di-ACC sebelumnya.`, flags: MessageFlags.Ephemeral });
       return;
     }
-    if (inv.buyerId && inv.buyerId !== interaction.user.id && !isBotAdmin(member, gData)) {
+    if (inv.status === 'pending') {
+      await interaction.reply({ content: `Bukti pembayaran **#${inv.ticketCode}** sudah terkirim dan sedang menunggu ACC Penanggung Jawab / Admin.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (inv.status === 'denied') {
+      await interaction.reply({ content: 'Transaksi ini sudah ditolak. Silakan hubungi Penanggung Jawab / Admin untuk invoice baru.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const activeTicket = gData.activeTickets.find(
+      (t) => t.channelId === interaction.channelId || t.code === inv.ticketCode
+    );
+    const sellerRef = getEffectiveSellerRef(gData, activeTicket, inv);
+    const isBuyerOwner =
+      !inv.buyerId ||
+      inv.buyerId === interaction.user.id ||
+      activeTicket?.userId === interaction.user.id;
+    const isVerifiedMember =
+      (Boolean(gData.verify.verifyRoleId) && memberHasRole(member, gData.verify.verifyRoleId)) ||
+      (Boolean(gData.ticket.memberRoleId) && memberHasRole(member, gData.ticket.memberRoleId));
+    const isStaff = isTicketSellerOrAdmin(member, sellerRef, gData);
+    if (!isBuyerOwner && !isStaff && !isVerifiedMember) {
+      await interaction.reply({ content: 'Tombol kirim bukti pembayaran ini hanya untuk pembeli pemilik tiket, role Member, Penanggung Jawab, atau Admin.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (inv.buyerId && inv.buyerId !== interaction.user.id && !isStaff) {
       await interaction.reply({ content: 'Invoice pada tiket Purchase ini terkunci untuk pemilik tiket.', flags: MessageFlags.Ephemeral });
       return;
+    }
+
+    const claim = await deferEphemeralClaim(interaction);
+    if (claim === 'claimed_by_other') {
+      return;
+    }
+    const deferred = claim === 'deferred';
+
+    // If the buyer already uploaded a proof image right before clicking Submit Payment Proof, attach it immediately.
+    const ch = interaction.channel as unknown as {
+      send?: (payload: Record<string, unknown>) => Promise<{ id: string }>;
+      messages?: {
+        fetch?: (opts: { limit: number }) => Promise<{
+          values: () => IterableIterator<{
+            id: string;
+            author?: { id?: string };
+            createdTimestamp?: number;
+            attachments?: Map<string, { url: string; name: string; contentType?: string | null }>;
+          }>;
+        }>;
+      };
+    } | null;
+    if (ch && typeof ch.send === 'function' && typeof ch.messages?.fetch === 'function') {
+      try {
+        const recent = await ch.messages.fetch({ limit: 8 });
+        const priorProofMsg = Array.from(recent.values()).find((m) => {
+          if (m.author?.id !== interaction.user.id) return false;
+          if (!m.attachments || m.attachments.size === 0) return false;
+          return Array.from(m.attachments.values()).some(
+            (att) => att.contentType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(att.name)
+          );
+        });
+        const priorAtt = priorProofMsg?.attachments
+          ? Array.from(priorProofMsg.attachments.values()).find(
+              (att) => att.contentType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(att.name)
+            )
+          : undefined;
+        if (priorAtt) {
+          await submitProofImageForInvoice({
+            store,
+            inv,
+            submitterId: interaction.user.id,
+            submitterTag: interaction.user.tag,
+            proofUrl: priorAtt.url,
+            replyFn: (payload) => ch.send!(payload as unknown as Record<string, unknown>),
+            ctx,
+          });
+          await replyOrEditSafe(
+            interaction,
+            {
+              content: `✅ Bukti pembayaran **#${inv.ticketCode}** berhasil dikirim dan menunggu tombol **ACC Produk** dari Penanggung Jawab / Admin.`,
+              flags: MessageFlags.Ephemeral,
+            },
+            deferred
+          );
+          return;
+        }
+      } catch {
+        // Fallback to waiting for the next image upload
+      }
     }
 
     pendingProofUploads.set(`${interaction.channelId}:${interaction.user.id}`, {
@@ -4725,10 +5656,14 @@ export async function handleButton(
       channelId: interaction.channelId,
       userId: interaction.user.id,
     });
-    await interaction.reply({
-      content: 'Silakan kirim **gambar bukti transfer QRIS** langsung di channel ini sekarang (tanpa batas waktu).',
-      flags: MessageFlags.Ephemeral,
-    });
+    await replyOrEditSafe(
+      interaction,
+      {
+        content: 'Silakan kirim **gambar bukti transfer QRIS** langsung di channel ini sekarang (tanpa batas waktu).',
+        flags: MessageFlags.Ephemeral,
+      },
+      deferred
+    );
     return;
   }
 
@@ -4738,7 +5673,7 @@ export async function handleButton(
   ) {
     const parts = interaction.customId.split(':');
     const invoiceId = parts[parts.length - 1] ?? '';
-    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    const inv = findInvoiceForChannelInteraction(gData, invoiceId, interaction.channelId, ['pending']);
     const activeTicket = gData.activeTickets.find((t) => t.channelId === interaction.channelId || (inv && t.code === inv.ticketCode));
     const sellerRef = getEffectiveSellerRef(gData, activeTicket, inv);
     if (!isTicketSellerOrAdmin(member, sellerRef, gData)) {
@@ -4993,6 +5928,88 @@ export async function handleModalSubmit(
   const guild = interaction.guild;
   const gData = ensureGuildData(store, guild.id);
   const member = interaction.member as GuildMember | null;
+
+  if (interaction.customId.startsWith('vouch_modal:')) {
+    const [, invoiceId = '', ratingRaw = '5'] = interaction.customId.split(':');
+    const rating = Math.max(1, Math.min(5, Number.parseInt(ratingRaw, 10) || 5));
+    const review = (interaction.fields.getTextInputValue('review_text') ?? '').trim().slice(0, 500);
+    const inv = gData.invoices.find((i) => i.id === invoiceId);
+    if (!inv || inv.status !== 'paid') {
+      await interaction.reply({ content: 'Invoice tidak ditemukan atau belum di-ACC.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ownerId = inv.buyerId ?? inv.submittedById;
+    if (ownerId && ownerId !== interaction.user.id && !isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Form testimoni ini khusus pembeli pada tiket tersebut.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const already = (gData.vouches ?? []).find((v) => v.invoiceId === inv.id);
+    if (already) {
+      await interaction.reply({ content: 'Testimoni untuk transaksi ini sudah pernah dikirim.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const vouch: VouchEntry = {
+      id: crypto.randomUUID().slice(0, 8),
+      invoiceId: inv.id,
+      ticketCode: inv.ticketCode,
+      buyerId: interaction.user.id,
+      buyerTag: interaction.user.tag,
+      product: inv.product,
+      amount: inv.amount,
+      sellerName: inv.sellerName,
+      sellerUserId: inv.sellerUserId,
+      rating,
+      review,
+      channelId: interaction.channelId ?? undefined,
+      createdAt: Date.now(),
+    };
+    gData.vouches = [vouch, ...(gData.vouches ?? [])].slice(0, MAX_VOUCHES_PER_GUILD);
+
+    const vouchEmbed = buildVouchEmbed(vouch, guild.name);
+    let postedChannelLabel = 'tiket ini';
+    let posted = false;
+    if (gData.ticket.vouchChannelId) {
+      try {
+        const vCh = await guild.channels.fetch(gData.ticket.vouchChannelId);
+        if (vCh && vCh.isTextBased() && 'send' in vCh) {
+          const sentVouch = await vCh.send({ embeds: [vouchEmbed], allowedMentions: { parse: [] } });
+          vouch.channelId = vCh.id;
+          if (sentVouch && typeof sentVouch === 'object' && 'id' in sentVouch) {
+            vouch.messageId = String((sentVouch as { id: unknown }).id);
+          }
+          postedChannelLabel = `<#${vCh.id}>`;
+          posted = true;
+        }
+      } catch {
+        posted = false;
+      }
+    }
+    if (!posted && interaction.channel && interaction.channel.isTextBased() && 'send' in interaction.channel) {
+      await interaction.channel.send({ embeds: [vouchEmbed], allowedMentions: { parse: [] } }).catch(() => undefined);
+    }
+    saveStore(store);
+
+    if (interaction.message && 'edit' in interaction.message && typeof interaction.message.edit === 'function') {
+      const disabledRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        [1, 2, 3, 4, 5].map((star) =>
+          new ButtonBuilder()
+            .setCustomId(`vouch_done:${inv.id}:${star}`)
+            .setLabel(`${star}`)
+            .setEmoji('⭐')
+            .setStyle(star === rating ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setDisabled(true)
+        )
+      );
+      await interaction.message.edit({ components: [disabledRow] }).catch(() => undefined);
+    }
+
+    ctx.pushLog('payment', `Testimoni baru ${rating}/5⭐ (#${inv.ticketCode})`, `${interaction.user.tag} · ${inv.product}`);
+    await interaction.reply({
+      content: `Terima kasih atas testimoni **${rating}/5 ⭐** kamu! Ulasan sudah diposting ke ${postedChannelLabel}.`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
 
   if (interaction.customId === 'vienna_verify_modal') {
     const rawNickname = interaction.fields.getTextInputValue('nickname').trim();

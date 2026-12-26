@@ -7,6 +7,7 @@ import type { NextFunction, Request, Response } from 'express';
 import {
   ActionRowBuilder,
   ActivityType,
+  AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
@@ -20,6 +21,26 @@ import {
 } from 'discord.js';
 import type { Guild, GuildMember } from 'discord.js';
 import { buildViennaSlashCommands } from './bot/commands.ts';
+import { buildAnnouncementPayloads } from './bot/announce.ts';
+import type { AnnouncementBannerPosition, AnnouncementMentionMode } from './bot/announce.ts';
+import {
+  DEFAULT_CLOSED_CHANNEL_NAME,
+  DEFAULT_OPEN_CHANNEL_NAME,
+  DEFAULT_PURCHASE_WELCOME_TEMPLATE,
+  DEFAULT_STORE_CLOSED_MESSAGE,
+  buildSalesCsv,
+  computeSalesSummary,
+  ensureStoreStatus,
+} from './bot/storeSuite.ts';
+import {
+  DEFAULT_FOLLOWUP_TEMPLATE,
+  MAX_PROMO_CODES_PER_GUILD,
+  buildPromoCardEmbed,
+  ensurePromoConfig,
+  isValidPromoCodeFormat,
+  normalizePromoCode,
+  resolveCustomerTier,
+} from './bot/promo.ts';
 import { normalizeDomainList } from './bot/automod.ts';
 import {
   buildGuildStructureSnapshot,
@@ -89,6 +110,7 @@ import {
 import type {
   ActivityKind,
   ActivityLogEntry,
+  AnnouncementTemplate,
   AutoModConfig,
   AutoModRuleKey,
   AutoResponderRule,
@@ -100,6 +122,8 @@ import type {
   GuildSummary,
   GuildViennaData,
   LogCategory,
+  PromoCode,
+  PromoDiscountType,
   ManualProduct,
   MatchType,
   PresenceStatus,
@@ -374,37 +398,7 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     }
     await refreshSavedPanelsOnStartup(readyClient, runtimeCtx);
 
-    // Restore persisted 24/7 voice music sessions automatically after startup
-    for (const guild of readyClient.guilds.cache.values()) {
-      const gData = ensureGuildData(store, guild.id);
-      const saved247 = gData.music247;
-      if (saved247?.enabled && saved247.voiceChannelId) {
-        const vc = guild.channels.cache.get(saved247.voiceChannelId);
-        if (vc && isVoiceChannelValid(vc)) {
-          const textCh = saved247.textChannelId
-            ? guild.channels.cache.get(saved247.textChannelId)
-            : null;
-          setTimeout(() => {
-            if (!client?.isReady() || client !== nextClient) return;
-            void joinGuildVoiceChannel(guild, vc, {
-              textChannelId: saved247.textChannelId,
-              textChannel: textCh && textCh.isTextBased() ? textCh : null,
-              mode247: true,
-              autoStart247: true,
-              onLog: (s, d) => pushLog('music', s, d),
-              onMode247Change: (enabled, voiceChannelId, textChannelId) => {
-                const target = ensureGuildData(store, guild.id);
-                target.music247 = { enabled, voiceChannelId, textChannelId };
-                saveStore(store);
-              },
-            }).catch((err) => {
-              const msg = err instanceof Error ? err.message : 'Gagal auto-join 24/7';
-              pushLog('error', `Auto-join 24/7 gagal (${guild.name})`, msg);
-            });
-          }, 3000).unref?.();
-        }
-      }
-    }
+    // Bot stays out of voice channels on startup and waits to be called via g!play, /play, g!join, /join, or Dashboard Join.
   });
 
   nextClient.on(Events.ShardDisconnect, () => {
@@ -783,6 +777,7 @@ app.post('/api/bot/upload-asset', express.json({ limit: '10mb' }), (req: Request
     'paymentLogImageUrl',
     'productImageUrl',
     'sellerQrisUrl',
+    'announcementBannerUrl',
   ]);
   if (!allowedFields.has(field)) {
     res.status(400).json({ error: 'Jenis aset upload tidak valid.' });
@@ -1297,7 +1292,7 @@ app.post('/api/bot/role-panel/send', async (req: Request, res: Response) => {
     channelId?: unknown;
     title?: unknown;
     description?: unknown;
-    roles?: Array<{ roleId?: unknown; label?: unknown; emoji?: unknown }>;
+    roles?: Array<{ roleId?: unknown; label?: unknown; emoji?: unknown; removeRoleId?: unknown }>;
   };
   const guildId = resolveStoreGuildId(body.guildId);
   const channelId = isSnowflakeOrEmpty(typeof body.channelId === 'string' ? body.channelId : '');
@@ -1322,8 +1317,10 @@ app.post('/api/bot/role-panel/send', async (req: Request, res: Response) => {
   }
 
   const rawRoles = Array.isArray(body.roles) ? body.roles.slice(0, 10) : [];
-  const validItems: Array<{ roleId: string; label: string; emoji: string }> = [];
+  const validItems: Array<{ roleId: string; label: string; emoji: string; removeRoleId: string }> = [];
   const seenRoleIds = new Set<string>();
+  const gData = ensureGuildData(store, guildId);
+  const nextRemoveMap: Record<string, string> = { ...(gData.rolePanelRemoveMap ?? {}) };
   for (const item of rawRoles) {
     const rid = isSnowflakeOrEmpty(typeof item?.roleId === 'string' ? item.roleId : '');
     if (!rid || rid === guild.id || seenRoleIds.has(rid)) continue;
@@ -1332,12 +1329,23 @@ app.post('/api/bot/role-panel/send', async (req: Request, res: Response) => {
     seenRoleIds.add(rid);
     const label = (typeof item?.label === 'string' && item.label.trim() ? item.label.trim() : roleObj.name).slice(0, 80);
     const emoji = typeof item?.emoji === 'string' ? item.emoji.trim().slice(0, 24) : '';
-    validItems.push({ roleId: rid, label, emoji });
+    const removeRid = isSnowflakeOrEmpty(typeof item?.removeRoleId === 'string' ? item.removeRoleId : '');
+    const validRemoveId = removeRid && removeRid !== guild.id && removeRid !== rid ? removeRid : '';
+    if (item?.removeRoleId !== undefined) {
+      if (validRemoveId) {
+        nextRemoveMap[rid] = validRemoveId;
+      } else {
+        delete nextRemoveMap[rid];
+      }
+    }
+    validItems.push({ roleId: rid, label, emoji, removeRoleId: validRemoveId });
   }
   if (validItems.length === 0) {
     res.status(400).json({ error: 'Pilih minimal 1 role valid yang dapat diberikan bot.' });
     return;
   }
+  gData.rolePanelRemoveMap = nextRemoveMap;
+  saveStore(store);
 
   const title = (typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'Ambil Role Otomatis').slice(0, 120);
   const description = (
@@ -1347,7 +1355,7 @@ app.post('/api/bot/role-panel/send', async (req: Request, res: Response) => {
   ).slice(0, 1500);
 
   const roleListText = validItems
-    .map((r) => `${r.emoji ? `${r.emoji} ` : '• '}<@&${r.roleId}> — **${r.label}**`)
+    .map((r) => `${r.emoji ? `${r.emoji} ` : '• '}<@&${r.roleId}> — **${r.label}**${r.removeRoleId ? ` *(otomatis melepas <@&${r.removeRoleId}>)*` : ''}`)
     .join('\n');
 
   const embed = new EmbedBuilder()
@@ -2155,51 +2163,842 @@ app.post('/api/bot/announce', async (req: Request, res: Response) => {
   }
 
   const body = req.body as {
+    guildId?: unknown;
     channelId?: unknown;
+    categoryId?: unknown;
+    sendToCategory?: unknown;
     title?: unknown;
     message?: unknown;
+    footerText?: unknown;
     asEmbed?: unknown;
     embedColor?: unknown;
+    bannerUrl?: unknown;
+    bannerPosition?: unknown;
+    mentionMode?: unknown;
+    mentionRoleId?: unknown;
   };
 
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+  const messageText = typeof body.message === 'string' ? body.message.trim().slice(0, 1800) : '';
+  const footerText = typeof body.footerText === 'string' ? body.footerText.trim().slice(0, 120) : '';
+  const rawBannerUrl = typeof body.bannerUrl === 'string' ? body.bannerUrl.trim() : '';
+  const bannerPosition: AnnouncementBannerPosition = body.bannerPosition === 'top' ? 'top' : 'bottom';
+  const asEmbed = body.asEmbed !== false;
+  const color =
+    typeof body.embedColor === 'string' && isValidHex(body.embedColor)
+      ? parseHexColor(body.embedColor)
+      : 0x4f46e5;
+
+  const rawMentionMode = typeof body.mentionMode === 'string' ? body.mentionMode.trim() : 'none';
+  const mentionMode: AnnouncementMentionMode =
+    rawMentionMode === 'everyone' || rawMentionMode === 'here' || rawMentionMode === 'role'
+      ? rawMentionMode
+      : 'none';
+  const mentionRoleId = typeof body.mentionRoleId === 'string' ? body.mentionRoleId.trim() : '';
+
+  if (!title && !messageText && !rawBannerUrl) {
+    res.status(400).json({ error: 'Isi minimal pesan pengumuman atau unggah gambar banner.' });
+    return;
+  }
+
+  const requestedGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : '';
+  const sendToCategory = body.sendToCategory === true;
+  const categoryId = typeof body.categoryId === 'string' ? body.categoryId.trim() : '';
   const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
-  if (!/^\d{17,22}$/.test(channelId)) {
-    res.status(400).json({ error: 'Pilih channel tujuan yang valid.' });
-    return;
-  }
 
-  const messageText = typeof body.message === 'string' ? body.message.trim() : '';
-  if (!messageText || messageText.length > 1800) {
-    res.status(400).json({ error: 'Isi pesan pengumuman wajib diisi (maks 1800 karakter).' });
-    return;
-  }
+  type SendableTextChannel = {
+    id: string;
+    name?: string;
+    guild: Guild;
+    send: (payload: Record<string, unknown>) => Promise<unknown>;
+  };
 
-  const channel = client.channels.cache.get(channelId);
-  if (!channel || !channel.isTextBased() || channel.isDMBased()) {
-    res.status(404).json({ error: 'Channel tidak ditemukan di server yang terhubung.' });
-    return;
-  }
+  const targetChannels: SendableTextChannel[] = [];
+  let targetGuild: Guild | undefined;
 
-  try {
-    if (body.asEmbed) {
-      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
-      const color =
-        typeof body.embedColor === 'string' && isValidHex(body.embedColor)
-          ? parseHexColor(body.embedColor)
-          : 0x4f46e5;
-      const embed = new EmbedBuilder().setColor(color).setDescription(messageText).setTimestamp();
-      if (title) embed.setTitle(title);
-      await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
-    } else {
-      await channel.send({ content: messageText, allowedMentions: { parse: [] } });
+  if (sendToCategory) {
+    if (!/^\d{17,22}$/.test(categoryId)) {
+      res.status(400).json({ error: 'Pilih folder / kategori tujuan yang valid.' });
+      return;
     }
-    pushLog('system', `Pengumuman dikirim ke #${'name' in channel ? channel.name : channelId}`, messageText.slice(0, 80));
+    const category = client.channels.cache.get(categoryId);
+    if (!category || category.isDMBased() || category.type !== ChannelType.GuildCategory) {
+      res.status(404).json({ error: 'Folder / kategori tidak ditemukan di server yang terhubung.' });
+      return;
+    }
+    targetGuild = category.guild;
+    if (requestedGuildId && targetGuild.id !== requestedGuildId) {
+      res.status(400).json({ error: 'Kategori tidak sesuai dengan server yang dipilih.' });
+      return;
+    }
+    const children = Array.from(targetGuild.channels.cache.values())
+      .filter(
+        (ch) =>
+          'parentId' in ch &&
+          ch.parentId === categoryId &&
+          (ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement) &&
+          ch.isTextBased()
+      )
+      .sort((a, b) => ('rawPosition' in a ? a.rawPosition : 0) - ('rawPosition' in b ? b.rawPosition : 0))
+      .slice(0, 10);
+
+    if (children.length === 0) {
+      res.status(400).json({ error: 'Tidak ada channel teks/pengumuman di dalam folder tersebut.' });
+      return;
+    }
+    for (const ch of children) {
+      targetChannels.push(ch as unknown as SendableTextChannel);
+    }
+  } else {
+    if (!/^\d{17,22}$/.test(channelId)) {
+      res.status(400).json({ error: 'Pilih channel tujuan yang valid.' });
+      return;
+    }
+    const channel = client.channels.cache.get(channelId);
+    if (!channel || !channel.isTextBased() || channel.isDMBased()) {
+      res.status(404).json({ error: 'Channel tidak ditemukan di server yang terhubung.' });
+      return;
+    }
+    if ('guild' in channel && channel.guild) {
+      targetGuild = channel.guild;
+      if (requestedGuildId && targetGuild.id !== requestedGuildId) {
+        res.status(400).json({ error: 'Channel tidak sesuai dengan server yang dipilih.' });
+        return;
+      }
+      targetChannels.push(channel as unknown as SendableTextChannel);
+    }
+  }
+
+  if (targetChannels.length === 0 || !targetGuild) {
+    res.status(404).json({ error: 'Tidak ada channel tujuan yang valid ditemukan.' });
+    return;
+  }
+
+  // Validate role mention belongs to the target guild
+  let validatedRoleId = '';
+  if (mentionMode === 'role') {
+    if (!/^\d{17,22}$/.test(mentionRoleId) || !targetGuild.roles.cache.has(mentionRoleId)) {
+      res.status(400).json({ error: 'Role yang dipilih untuk mention tidak ditemukan di server ini.' });
+      return;
+    }
+    validatedRoleId = mentionRoleId;
+  }
+
+  // Resolve banner image (local uploaded asset OR safe HTTPS URL) into Discord attachment buffer
+  let bannerBuffer: Buffer | null = null;
+  let bannerFileName = '';
+  let fallbackBannerUrl: string | null = null;
+  if (rawBannerUrl) {
+    if (isLocalUploadedAssetPath(rawBannerUrl)) {
+      const localName = rawBannerUrl.split('/').pop() ?? '';
+      const uploadsDir = getUploadedAssetsDir();
+      const resolvedPath = path.resolve(uploadsDir, localName);
+      if (!resolvedPath.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolvedPath)) {
+        res.status(400).json({ error: 'File banner yang diunggah tidak ditemukan. Silakan unggah ulang.' });
+        return;
+      }
+      bannerBuffer = fs.readFileSync(resolvedPath);
+      const ext = path.extname(localName).toLowerCase() || '.png';
+      bannerFileName = `announcement-banner${ext}`;
+    } else if (isSafeHttpsUrl(rawBannerUrl)) {
+      const resolved = await resolveImageOrPinterestUrl(rawBannerUrl);
+      if (!resolved.ok) {
+        res.status(400).json({ error: `Banner pengumuman: ${resolved.error ?? 'URL gambar tidak dapat dimuat.'}` });
+        return;
+      }
+      const targetBannerUrl = resolved.imageUrl ?? rawBannerUrl;
+      const fetched = await fetchCachedImageAttachment(
+        targetBannerUrl,
+        `announce-${targetGuild.id}`,
+        'announcement-banner'
+      );
+      if (fetched) {
+        bannerBuffer = Buffer.isBuffer(fetched.attachment) ? fetched.attachment : null;
+        bannerFileName = fetched.name ?? 'announcement-banner.png';
+      } else {
+        fallbackBannerUrl = targetBannerUrl;
+      }
+    } else {
+      res.status(400).json({ error: 'URL banner harus berupa file upload atau tautan HTTPS publik.' });
+      return;
+    }
+  }
+
+  const sentNames: string[] = [];
+  const failedChannels: string[] = [];
+
+  for (const ch of targetChannels) {
+    try {
+      const files =
+        bannerBuffer && bannerFileName
+          ? [new AttachmentBuilder(bannerBuffer, { name: bannerFileName })]
+          : undefined;
+      const imageRef = bannerBuffer && bannerFileName
+        ? `attachment://${bannerFileName}`
+        : fallbackBannerUrl;
+
+      const built = buildAnnouncementPayloads({
+        title,
+        message: messageText,
+        footerText,
+        asEmbed,
+        embedColor: color,
+        imageRef,
+        bannerPosition,
+        mentionMode,
+        mentionRoleId: validatedRoleId,
+        files,
+      });
+
+      if (!built.ok) {
+        res.status(400).json({ error: built.error });
+        return;
+      }
+
+      for (const payload of built.payloads) {
+        await ch.send(payload as unknown as Record<string, unknown>);
+      }
+      sentNames.push(`#${ch.name ?? ch.id}`);
+    } catch {
+      failedChannels.push(`#${ch.name ?? ch.id}`);
+    }
+  }
+
+  if (sentNames.length === 0) {
+    const errMsg = `Gagal mengirim pengumuman ke ${failedChannels.join(', ')}. Pastikan bot punya izin Send Messages, Embed Links, dan Attach Files.`;
+    pushLog('error', 'Pengumuman gagal dikirim', errMsg);
+    res.status(500).json({ error: errMsg });
+    return;
+  }
+
+  const summary =
+    sentNames.length > 1
+      ? `Pengumuman dikirim ke ${sentNames.length} channel (${targetGuild.name})`
+      : `Pengumuman dikirim ke ${sentNames[0]} (${targetGuild.name})`;
+  pushLog('system', summary, (title || messageText || 'Banner pengumuman').slice(0, 80));
+  res.json({
+    ok: true,
+    sentCount: sentNames.length,
+    targetNames: sentNames,
+    failedChannels,
+    guildName: targetGuild.name,
+  });
+});
+
+app.get('/api/bot/announcements/templates', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.json({ guildId: '', templates: [] });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const templates = [...(gData.announcementTemplates ?? [])].sort(
+    (a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+  );
+  res.json({ guildId, templates });
+});
+
+app.post('/api/bot/announcements/templates', (req: Request, res: Response) => {
+  const body = req.body as {
+    guildId?: unknown;
+    id?: unknown;
+    name?: unknown;
+    categoryId?: unknown;
+    channelId?: unknown;
+    sendToCategory?: unknown;
+    message?: unknown;
+    footerText?: unknown;
+    asEmbed?: unknown;
+    embedColor?: unknown;
+    bannerUrl?: unknown;
+    bannerPosition?: unknown;
+    mentionMode?: unknown;
+    mentionRoleId?: unknown;
+  };
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Pilih server Discord terlebih dahulu.' });
+    return;
+  }
+  const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1800) : '';
+  const bannerUrl = typeof body.bannerUrl === 'string' ? body.bannerUrl.trim() : '';
+  if (!message && !bannerUrl) {
+    res.status(400).json({ error: 'Isi pesan atau unggah banner terlebih dahulu sebelum menyimpan.' });
+    return;
+  }
+  if (bannerUrl && !isLocalUploadedAssetPath(bannerUrl) && !isSafeHttpsUrl(bannerUrl)) {
+    res.status(400).json({ error: 'URL banner harus berupa file upload atau tautan HTTPS publik.' });
+    return;
+  }
+  const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+  const fallbackName = message
+    ? message.split('\n')[0].replace(/[*_~`#]/g, '').trim().slice(0, 48)
+    : 'Banner Pengumuman';
+  const name = (rawName || fallbackName || 'Template Pengumuman').slice(0, 80);
+
+  const gData = ensureGuildData(store, guildId);
+  const existingList = [...(gData.announcementTemplates ?? [])];
+  const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+  const existingIndex = requestedId
+    ? existingList.findIndex((item) => item.id === requestedId)
+    : -1;
+
+  if (existingIndex === -1 && existingList.length >= 30) {
+    res.status(400).json({ error: 'Maksimal 30 pengumuman tersimpan per server. Hapus salah satu dulu.' });
+    return;
+  }
+
+  const rawMentionMode = typeof body.mentionMode === 'string' ? body.mentionMode.trim() : 'none';
+  const mentionMode: AnnouncementMentionMode =
+    rawMentionMode === 'everyone' || rawMentionMode === 'here' || rawMentionMode === 'role'
+      ? rawMentionMode
+      : 'none';
+  const categoryId = isSnowflakeOrEmpty(body.categoryId) ?? '';
+  const channelId = isSnowflakeOrEmpty(body.channelId) ?? '';
+  const mentionRoleId = isSnowflakeOrEmpty(body.mentionRoleId) ?? '';
+
+  const template: AnnouncementTemplate = {
+    id: existingIndex >= 0 ? existingList[existingIndex].id : crypto.randomUUID().slice(0, 12),
+    name,
+    categoryId: categoryId || undefined,
+    channelId: channelId || undefined,
+    sendToCategory: body.sendToCategory === true,
+    message,
+    footerText: typeof body.footerText === 'string' ? body.footerText.trim().slice(0, 120) : '',
+    asEmbed: body.asEmbed !== false,
+    embedColor:
+      typeof body.embedColor === 'string' && isValidHex(body.embedColor)
+        ? body.embedColor.toUpperCase()
+        : '#4F46E5',
+    bannerUrl: bannerUrl || undefined,
+    bannerPosition: body.bannerPosition === 'bottom' ? 'bottom' : 'top',
+    mentionMode,
+    mentionRoleId: mentionMode === 'role' && mentionRoleId ? mentionRoleId : undefined,
+    updatedAt: Date.now(),
+  };
+
+  if (existingIndex >= 0) {
+    existingList[existingIndex] = template;
+  } else {
+    existingList.unshift(template);
+  }
+  gData.announcementTemplates = existingList;
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog(
+    'system',
+    existingIndex >= 0 ? `Template pengumuman "${name}" diperbarui` : `Template pengumuman "${name}" disimpan`,
+    guildId
+  );
+
+  const sorted = [...existingList].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  res.json({ ok: true, template, templates: sorted });
+});
+
+app.delete('/api/bot/announcements/templates/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID template wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const before = gData.announcementTemplates ?? [];
+  const target = before.find((item) => item.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Template pengumuman tidak ditemukan.' });
+    return;
+  }
+  const after = before.filter((item) => item.id !== id);
+  gData.announcementTemplates = after;
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Template pengumuman "${target.name}" dihapus`, guildId);
+  res.json({ ok: true, templates: [...after].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)) });
+});
+
+app.get('/api/bot/store-suite', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const storeStatus = ensureStoreStatus(gData);
+  const salesSummary = computeSalesSummary(gData.invoices);
+  const vouches = (gData.vouches ?? []).slice(0, 100);
+  const transcripts = (gData.transcripts ?? []).map(({ content: _raw, ...meta }) => ({
+    ...meta,
+    hasContent: Boolean(_raw),
+  }));
+  res.json({
+    guildId,
+    storeStatus,
+    ticketSettings: {
+      vouchChannelId: gData.ticket.vouchChannelId ?? '',
+      transcriptChannelId: gData.ticket.transcriptChannelId ?? '',
+      dmTranscript: gData.ticket.dmTranscript !== false,
+      purchaseWelcomeEnabled: gData.ticket.purchaseWelcomeEnabled !== false,
+      purchaseWelcomeMessage: gData.ticket.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
+    },
+    salesSummary,
+    vouches,
+    transcripts,
+  });
+});
+
+app.get('/api/bot/store-suite/transcript/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID transkrip wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const item = (gData.transcripts ?? []).find((t) => t.id === id);
+  if (!item) {
+    res.status(404).json({ error: 'Transkrip tidak ditemukan.' });
+    return;
+  }
+  const safeCode = item.ticketCode.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'ticket';
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="transkrip-${safeCode}.txt"`);
+  res.send(item.content);
+});
+
+app.get('/api/bot/store-suite/export-csv', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const csv = buildSalesCsv(gData.invoices);
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="rekap-penjualan-${guildId}-${stamp}.csv"`);
+  res.send(`\uFEFF${csv}`);
+});
+
+app.put('/api/bot/store-suite/settings', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const storeStatus = ensureStoreStatus(gData);
+
+  if (body.vouchChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.vouchChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel testimoni tidak valid.' });
+      return;
+    }
+    gData.ticket.vouchChannelId = val;
+  }
+  if (body.transcriptChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.transcriptChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel arsip transkrip tidak valid.' });
+      return;
+    }
+    gData.ticket.transcriptChannelId = val;
+  }
+  if (typeof body.dmTranscript === 'boolean') {
+    gData.ticket.dmTranscript = body.dmTranscript;
+  }
+  if (typeof body.purchaseWelcomeEnabled === 'boolean') {
+    gData.ticket.purchaseWelcomeEnabled = body.purchaseWelcomeEnabled;
+  }
+  if (typeof body.purchaseWelcomeMessage === 'string') {
+    const trimmed = body.purchaseWelcomeMessage.trim();
+    gData.ticket.purchaseWelcomeMessage = trimmed ? trimmed.slice(0, 1500) : DEFAULT_PURCHASE_WELCOME_TEMPLATE;
+  }
+
+  if (body.statusChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.statusChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel status toko tidak valid.' });
+      return;
+    }
+    storeStatus.statusChannelId = val;
+  }
+  if (body.announceChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.announceChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel pengumuman status tidak valid.' });
+      return;
+    }
+    storeStatus.announceChannelId = val;
+  }
+  if (typeof body.openChannelName === 'string') {
+    storeStatus.openChannelName = body.openChannelName.trim().slice(0, 90) || DEFAULT_OPEN_CHANNEL_NAME;
+  }
+  if (typeof body.closedChannelName === 'string') {
+    storeStatus.closedChannelName = body.closedChannelName.trim().slice(0, 90) || DEFAULT_CLOSED_CHANNEL_NAME;
+  }
+  if (typeof body.closedMessage === 'string') {
+    storeStatus.closedMessage = body.closedMessage.trim().slice(0, 600) || DEFAULT_STORE_CLOSED_MESSAGE;
+  }
+  storeStatus.updatedAt = Date.now();
+
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', 'Pengaturan Toko, Vouch, Transkrip & Sambutan diperbarui', guildId);
+
+  res.json({
+    ok: true,
+    storeStatus,
+    ticketSettings: {
+      vouchChannelId: gData.ticket.vouchChannelId ?? '',
+      transcriptChannelId: gData.ticket.transcriptChannelId ?? '',
+      dmTranscript: gData.ticket.dmTranscript !== false,
+      purchaseWelcomeEnabled: gData.ticket.purchaseWelcomeEnabled !== false,
+      purchaseWelcomeMessage: gData.ticket.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
+    },
+  });
+});
+
+app.post('/api/bot/store-suite/status', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  if (typeof body.isOpen !== 'boolean') {
+    res.status(400).json({ error: 'Parameter isOpen harus boolean.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const storeStatus = ensureStoreStatus(gData);
+  const nextOpen = body.isOpen;
+  storeStatus.isOpen = nextOpen;
+  if (typeof body.closedMessage === 'string' && body.closedMessage.trim()) {
+    storeStatus.closedMessage = body.closedMessage.trim().slice(0, 600);
+  }
+  storeStatus.updatedAt = Date.now();
+  storeStatus.updatedBy = 'Dashboard';
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+
+  let channelRenamed = false;
+  let announced = false;
+  const guild = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  if (guild) {
+    if (storeStatus.statusChannelId) {
+      const targetName = nextOpen
+        ? (storeStatus.openChannelName || DEFAULT_OPEN_CHANNEL_NAME)
+        : (storeStatus.closedChannelName || DEFAULT_CLOSED_CHANNEL_NAME);
+      try {
+        const ch = await guild.channels.fetch(storeStatus.statusChannelId);
+        if (ch && 'setName' in ch && typeof ch.setName === 'function') {
+          await ch.setName(targetName, 'Status toko diubah dari Dashboard');
+          channelRenamed = true;
+        }
+      } catch {
+        channelRenamed = false;
+      }
+    }
+    if (body.announce !== false && storeStatus.announceChannelId) {
+      try {
+        const annCh = await guild.channels.fetch(storeStatus.announceChannelId);
+        if (annCh && annCh.isTextBased() && 'send' in annCh) {
+          const emb = new EmbedBuilder()
+            .setColor(nextOpen ? 0x16a34a : 0xef4444)
+            .setTitle(nextOpen ? '🟢 TOKO RESMI BUKA' : '🔴 TOKO SEMENTARA TUTUP')
+            .setDescription(
+              nextOpen
+                ? 'Halo semuanya! Toko sudah **BUKA** dan siap menerima pesanan. Silakan buat tiket pembelian ya!'
+                : storeStatus.closedMessage || DEFAULT_STORE_CLOSED_MESSAGE
+            )
+            .setFooter({ text: `${guild.name} • Status Toko` })
+            .setTimestamp();
+          await annCh.send({ embeds: [emb], allowedMentions: { parse: [] } });
+          announced = true;
+        }
+      } catch {
+        announced = false;
+      }
+    }
+  }
+
+  pushLog(
+    'system',
+    `Status toko diubah menjadi ${nextOpen ? 'BUKA' : 'TUTUP'}`,
+    `${guild?.name ?? guildId} · via Dashboard`
+  );
+  res.json({ ok: true, storeStatus, channelRenamed, announced });
+});
+
+app.get('/api/bot/promo', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const promoConfig = ensurePromoConfig(gData);
+  const promoCodes = [...(gData.promoCodes ?? [])].sort((a, b) => b.createdAt - a.createdAt);
+  const now = Date.now();
+  const activePromoCount = promoCodes.filter(
+    (p) =>
+      p.active &&
+      (p.expiresAt === null || p.expiresAt > now) &&
+      (p.maxUses === 0 || p.usedCount < p.maxUses)
+  ).length;
+
+  const customers = Object.values(gData.customerProfiles ?? {})
+    .sort((a, b) => b.totalSpent - a.totalSpent || b.points - a.points)
+    .map((p) => ({
+      ...p,
+      tier: resolveCustomerTier(p.totalSpent, promoConfig),
+    }));
+  const repeatBuyers = customers.filter((c) => c.paidCount >= 2).length;
+  const totalPoints = customers.reduce((sum, c) => sum + (c.points || 0), 0);
+
+  res.json({
+    guildId,
+    promoConfig,
+    promoCodes,
+    customers: customers.slice(0, 100),
+    stats: {
+      activePromoCount,
+      totalPromoCount: promoCodes.length,
+      totalCustomers: customers.length,
+      repeatBuyers,
+      totalPoints,
+    },
+  });
+});
+
+app.post('/api/bot/promo/codes', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  if (!gData.promoCodes) gData.promoCodes = [];
+  if (gData.promoCodes.length >= MAX_PROMO_CODES_PER_GUILD) {
+    res.status(400).json({ error: `Batas maksimal ${MAX_PROMO_CODES_PER_GUILD} kode promo per server tercapai.` });
+    return;
+  }
+
+  const code = normalizePromoCode(String(body.code ?? ''));
+  if (!isValidPromoCodeFormat(code)) {
+    res.status(400).json({ error: 'Format kode promo tidak valid (3–24 karakter huruf, angka, _, atau -).' });
+    return;
+  }
+  if (gData.promoCodes.some((p) => p.code === code)) {
+    res.status(409).json({ error: `Kode promo ${code} sudah ada.` });
+    return;
+  }
+
+  const discountType: PromoDiscountType = body.discountType === 'percent' ? 'percent' : 'fixed';
+  const rawValue = Math.floor(Number(body.discountValue));
+  if (!Number.isFinite(rawValue) || rawValue < 1) {
+    res.status(400).json({ error: 'Nilai potongan harus berupa angka positif.' });
+    return;
+  }
+  if (discountType === 'percent' && rawValue > 95) {
+    res.status(400).json({ error: 'Diskon persen maksimal 95%.' });
+    return;
+  }
+
+  const minOrder = Math.max(0, Math.floor(Number(body.minOrder) || 0));
+  const maxUses = Math.max(0, Math.floor(Number(body.maxUses) || 0));
+  const daysValidRaw = Number(body.daysValid);
+  const expiresAt =
+    Number.isFinite(daysValidRaw) && daysValidRaw >= 1
+      ? Date.now() + Math.min(365, Math.floor(daysValidRaw)) * 86_400_000
+      : null;
+  const description = typeof body.description === 'string' ? body.description.trim().slice(0, 300) : '';
+
+  const promo: PromoCode = {
+    code,
+    discountType,
+    discountValue: rawValue,
+    minOrder,
+    maxUses,
+    usedCount: 0,
+    expiresAt,
+    active: true,
+    description: description || undefined,
+    createdAt: Date.now(),
+    createdBy: 'Dashboard',
+  };
+  gData.promoCodes.unshift(promo);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Kode promo dibuat: ${promo.code}`, guildId);
+  res.status(201).json({ ok: true, promo });
+});
+
+app.patch('/api/bot/promo/codes/:code', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId ?? req.query.guildId);
+  const code = normalizePromoCode(String(req.params.code ?? ''));
+  if (!guildId || !code) {
+    res.status(400).json({ error: 'Guild ID dan kode promo wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const promo = (gData.promoCodes ?? []).find((p) => p.code === code);
+  if (!promo) {
+    res.status(404).json({ error: `Kode promo ${code} tidak ditemukan.` });
+    return;
+  }
+  if (typeof body.active === 'boolean') {
+    promo.active = body.active;
+  }
+  if (body.description !== undefined && typeof body.description === 'string') {
+    promo.description = body.description.trim().slice(0, 300) || undefined;
+  }
+  if (body.maxUses !== undefined) {
+    promo.maxUses = Math.max(0, Math.floor(Number(body.maxUses) || 0));
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, promo });
+});
+
+app.delete('/api/bot/promo/codes/:code', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const code = normalizePromoCode(String(req.params.code ?? ''));
+  if (!guildId || !code) {
+    res.status(400).json({ error: 'Guild ID dan kode promo wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const before = (gData.promoCodes ?? []).length;
+  gData.promoCodes = (gData.promoCodes ?? []).filter((p) => p.code !== code);
+  if (gData.promoCodes.length === before) {
+    res.status(404).json({ error: `Kode promo ${code} tidak ditemukan.` });
+    return;
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Kode promo dihapus: ${code}`, guildId);
+  res.json({ ok: true });
+});
+
+app.post('/api/bot/promo/codes/:code/announce', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  const code = normalizePromoCode(String(req.params.code ?? ''));
+  if (!guildId || !code) {
+    res.status(400).json({ error: 'Guild ID dan kode promo wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const promoCfg = ensurePromoConfig(gData);
+  const promo = (gData.promoCodes ?? []).find((p) => p.code === code);
+  if (!promo) {
+    res.status(404).json({ error: `Kode promo ${code} tidak ditemukan.` });
+    return;
+  }
+  const overrideChannel = body.channelId !== undefined ? isSnowflakeOrEmpty(body.channelId) : '';
+  if (overrideChannel === null) {
+    res.status(400).json({ error: 'Channel pengumuman promo tidak valid.' });
+    return;
+  }
+  const targetChannelId = overrideChannel || promoCfg.promoChannelId;
+  if (!targetChannelId) {
+    res.status(400).json({ error: 'Pilih channel pengumuman promo terlebih dahulu di Pengaturan Retensi.' });
+    return;
+  }
+  if (!client?.isReady()) {
+    res.status(503).json({ error: 'Bot Discord sedang tidak terhubung.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  try {
+    const ch = await guild.channels.fetch(targetChannelId);
+    if (!ch || !ch.isTextBased() || !('send' in ch)) {
+      res.status(400).json({ error: 'Channel tujuan bukan text channel yang valid.' });
+      return;
+    }
+    const embed = buildPromoCardEmbed(promo, guild.name);
+    await ch.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    pushLog('system', `Kartu promo ${promo.code} dikirim ke #${'name' in ch ? ch.name : targetChannelId}`, guild.name);
     res.json({ ok: true });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Gagal mengirim pengumuman ke channel.';
-    pushLog('error', 'Pengumuman gagal dikirim', msg);
-    res.status(500).json({ error: msg });
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Gagal mengirim pengumuman promo ke Discord.',
+    });
   }
+});
+
+app.put('/api/bot/promo/settings', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensurePromoConfig(gData);
+
+  if (typeof body.loyaltyEnabled === 'boolean') {
+    cfg.loyaltyEnabled = body.loyaltyEnabled;
+  }
+  if (body.pointsPerRupiah !== undefined) {
+    const val = Math.floor(Number(body.pointsPerRupiah));
+    if (!Number.isFinite(val) || val < 100 || val > 10_000_000) {
+      res.status(400).json({ error: 'Rasio Rupiah per 1 poin harus antara Rp 100 – Rp 10.000.000.' });
+      return;
+    }
+    cfg.pointsPerRupiah = val;
+  }
+  if (body.silverThreshold !== undefined) {
+    cfg.silverThreshold = Math.max(0, Math.floor(Number(body.silverThreshold) || 0));
+  }
+  if (body.goldThreshold !== undefined) {
+    cfg.goldThreshold = Math.max(cfg.silverThreshold, Math.floor(Number(body.goldThreshold) || 0));
+  }
+  if (body.sultanThreshold !== undefined) {
+    cfg.sultanThreshold = Math.max(cfg.goldThreshold, Math.floor(Number(body.sultanThreshold) || 0));
+  }
+  if (body.rewardRoleId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.rewardRoleId);
+    if (val === null) {
+      res.status(400).json({ error: 'Role VIP tidak valid.' });
+      return;
+    }
+    cfg.rewardRoleId = val;
+  }
+  if (body.rewardMinSpent !== undefined) {
+    cfg.rewardMinSpent = Math.max(0, Math.floor(Number(body.rewardMinSpent) || 0));
+  }
+  if (body.promoChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.promoChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel pengumuman promo tidak valid.' });
+      return;
+    }
+    cfg.promoChannelId = val;
+  }
+  if (typeof body.followUpEnabled === 'boolean') {
+    cfg.followUpEnabled = body.followUpEnabled;
+  }
+  if (typeof body.followUpMessage === 'string') {
+    const trimmed = body.followUpMessage.trim();
+    cfg.followUpMessage = trimmed ? trimmed.slice(0, 1200) : DEFAULT_FOLLOWUP_TEMPLATE;
+  }
+  cfg.updatedAt = Date.now();
+
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', 'Pengaturan Promo & Retensi Pembeli diperbarui', guildId);
+  res.json({ ok: true, promoConfig: cfg });
 });
 
 app.post('/api/bot/reconnect', async (_req: Request, res: Response) => {
@@ -2666,16 +3465,17 @@ app.post('/api/bot/music/join', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'Channel yang dipilih bukan voice/stage channel yang valid.' });
     return;
   }
-  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
   try {
     await joinGuildVoiceChannel(guild, channel, {
-      mode247: savedMode247,
+      mode247: false,
+      autoStart247: false,
+      skipAutoStartTimer: true,
       onLog: (s, d) => pushLog('music', s, d),
       onMode247Change: persistMusic247(guildId),
     });
     res.json({
       ok: true,
-      message: `Bot bergabung ke #${channel.name} (${guild.name})${savedMode247 ? ' — Mode 24/7 aktif.' : '.'}`,
+      message: `Bot bergabung ke #${channel.name} (${guild.name}) dan menunggu lagu (g!play / /play / Dashboard).`,
       snapshot: buildEnrichedMusicSnapshot(guildId),
     });
   } catch (err) {
@@ -2736,11 +3536,10 @@ app.post('/api/bot/music/play', async (req: Request, res: Response) => {
     return;
   }
 
-  const savedMode247 = ensureGuildData(store, guildId).music247?.enabled ?? true;
   try {
     const tracks = await resolveMusicTracks(query, 'Dashboard Admin');
     const { added, startedNow, playError } = await enqueueAndPlayTracks(guild, voiceChannel, tracks, {
-      mode247: savedMode247,
+      mode247: false,
       onLog: (s, d) => pushLog('music', s, d),
       onMode247Change: persistMusic247(guildId),
     });

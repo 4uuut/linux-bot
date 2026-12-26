@@ -502,5 +502,98 @@ export function buildViennaSlashCommands() {
             { name: 'Mati (OFF)', value: 'off' }
           )
       ),
+
+    new SlashCommandBuilder()
+      .setName('rekap')
+      .setDescription('Lihat rekap omset, produk terlaris, dan penjualan per penjual/PJ'),
+
+    new SlashCommandBuilder()
+      .setName('toko')
+      .setDescription('Atur atau cek status toko (Buka / Tutup)')
+      .addSubcommand((sub) =>
+        sub.setName('buka').setDescription('Tandai toko sedang BUKA dan perbarui channel status')
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('tutup')
+          .setDescription('Tandai toko sedang TUTUP dan perbarui channel status')
+          .addStringOption((opt) =>
+            opt
+              .setName('pesan')
+              .setDescription('Pesan penutupan toko (opsional)')
+              .setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub.setName('status').setDescription('Cek status toko saat ini')
+      ),
+
+    new SlashCommandBuilder()
+      .setName('promo')
+      .setDescription('Kelola atau pakai kode promo / kupon diskon toko')
+      .addSubcommand((sub) =>
+        sub.setName('list').setDescription('Lihat daftar kode promo yang sedang aktif')
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('pakai')
+          .setDescription('Terapkan kode promo ke invoice tiket pembelian ini')
+          .addStringOption((opt) =>
+            opt.setName('kode').setDescription('Kode promo (misal: HEMAT10)').setRequired(true)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('buat')
+          .setDescription('Buat kode promo baru (khusus Admin)')
+          .addStringOption((opt) =>
+            opt.setName('kode').setDescription('Kode unik 3-24 huruf/angka').setRequired(true)
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('tipe')
+              .setDescription('Jenis potongan')
+              .setRequired(true)
+              .addChoices(
+                { name: 'Persen (%)', value: 'percent' },
+                { name: 'Nominal Tetap (Rp)', value: 'fixed' }
+              )
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('nilai').setDescription('Besaran diskon (% atau Rupiah)').setMinValue(1).setRequired(true)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('min_belanja').setDescription('Minimal belanja dalam Rupiah (opsional)').setMinValue(0).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('kuota').setDescription('Batas pemakaian, 0 = tanpa batas').setMinValue(0).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('hari_berlaku').setDescription('Masa aktif dalam hari (opsional)').setMinValue(1).setMaxValue(365).setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('hapus')
+          .setDescription('Hapus kode promo (khusus Admin)')
+          .addStringOption((opt) =>
+            opt.setName('kode').setDescription('Kode promo yang akan dihapus').setRequired(true)
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('poin')
+      .setDescription('Cek poin loyalitas dan pelanggan setia (VIP)')
+      .addSubcommand((sub) =>
+        sub
+          .setName('cek')
+          .setDescription('Cek poin dan tier loyalitas pembeli')
+          .addUserOption((opt) =>
+            opt.setName('user').setDescription('Member yang ingin dicek (opsional)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub.setName('top').setDescription('Lihat leaderboard pelanggan setia')
+      ),
   ];
 }

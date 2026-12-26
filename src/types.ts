@@ -151,6 +151,11 @@ export interface TicketConfig {
   questionCategoryId: string;
   memberRoleId: string;
   purchaseLogChannelId: string;
+  vouchChannelId?: string;
+  transcriptChannelId?: string;
+  dmTranscript?: boolean;
+  purchaseWelcomeEnabled?: boolean;
+  purchaseWelcomeMessage?: string;
 }
 
 export interface ActiveTicket {
@@ -183,6 +188,10 @@ export interface QrisInvoice {
   productCode?: string;
   sellerName?: string;
   sellerUserId?: string;
+  originalAmount?: number;
+  discountAmount?: number;
+  appliedPromoCode?: string;
+  loyaltyAwarded?: boolean;
   status: 'unpaid' | 'pending' | 'paid' | 'denied';
   createdAt: number;
   updatedAt: number;
@@ -259,6 +268,115 @@ export interface GuildViennaData {
   modCases: ModCase[];
   autoMod: AutoModConfig;
   music247?: Music247Config;
+  rolePanelRemoveMap?: Record<string, string>;
+  announcementTemplates?: AnnouncementTemplate[];
+  storeStatus?: StoreStatusConfig;
+  vouches?: VouchEntry[];
+  transcripts?: TranscriptEntry[];
+  promoConfig?: PromoRetentionConfig;
+  promoCodes?: PromoCode[];
+  customerProfiles?: Record<string, CustomerProfile>;
+}
+
+export type PromoDiscountType = 'percent' | 'fixed';
+
+export interface PromoCode {
+  code: string;
+  description?: string;
+  discountType: PromoDiscountType;
+  discountValue: number;
+  minOrder: number;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: number | null;
+  active: boolean;
+  createdAt: number;
+  createdBy?: string;
+}
+
+export interface CustomerProfile {
+  userId: string;
+  tag: string;
+  paidCount: number;
+  totalSpent: number;
+  points: number;
+  lastOrderAt: number;
+  lastProduct?: string;
+  vipGranted?: boolean;
+}
+
+export interface PromoRetentionConfig {
+  loyaltyEnabled: boolean;
+  pointsPerRupiah: number;
+  silverThreshold: number;
+  goldThreshold: number;
+  sultanThreshold: number;
+  rewardRoleId: string;
+  rewardMinSpent: number;
+  promoChannelId: string;
+  followUpEnabled: boolean;
+  followUpMessage: string;
+  updatedAt: number;
+}
+
+export interface StoreStatusConfig {
+  isOpen: boolean;
+  closedMessage: string;
+  statusChannelId: string;
+  openChannelName: string;
+  closedChannelName: string;
+  announceChannelId?: string;
+  updatedAt: number;
+  updatedBy?: string;
+}
+
+export interface VouchEntry {
+  id: string;
+  invoiceId: string;
+  ticketCode: string;
+  buyerId: string;
+  buyerTag: string;
+  product: string;
+  amount: number;
+  sellerName?: string;
+  sellerUserId?: string;
+  rating: number;
+  review: string;
+  messageId?: string;
+  channelId?: string;
+  createdAt: number;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  ticketCode: string;
+  ticketType: TicketType;
+  userId?: string;
+  channelId: string;
+  closedByTag: string;
+  messageCount: number;
+  fileName: string;
+  content: string;
+  postedChannelId?: string;
+  postedMessageId?: string;
+  createdAt: number;
+}
+
+export interface AnnouncementTemplate {
+  id: string;
+  name: string;
+  categoryId?: string;
+  channelId?: string;
+  sendToCategory?: boolean;
+  message: string;
+  footerText?: string;
+  asEmbed: boolean;
+  embedColor: string;
+  bannerUrl?: string;
+  bannerPosition: 'top' | 'bottom';
+  mentionMode: 'none' | 'everyone' | 'here' | 'role';
+  mentionRoleId?: string;
+  updatedAt: number;
 }
 
 export interface ActivityLogEntry {

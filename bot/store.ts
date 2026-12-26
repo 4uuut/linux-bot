@@ -8,6 +8,11 @@ import type {
   GuildViennaData,
   VercelBridgeConfig,
 } from '../src/types.ts';
+import {
+  DEFAULT_PURCHASE_WELCOME_TEMPLATE,
+  createDefaultStoreStatus,
+} from './storeSuite.ts';
+import { createDefaultPromoConfig } from './promo.ts';
 
 export const DEFAULT_GUILD_ID =
   (process.env.DISCORD_GUILD_ID ?? '').trim() || '1512484368466182174';
@@ -94,6 +99,11 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
       memberRoleId: verifyRoleId,
       purchaseLogChannelId:
         (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim() || '1562754967499182131',
+      vouchChannelId: '',
+      transcriptChannelId: '',
+      dmTranscript: true,
+      purchaseWelcomeEnabled: true,
+      purchaseWelcomeMessage: DEFAULT_PURCHASE_WELCOME_TEMPLATE,
     },
     ticketBannerUrl: DEFAULT_ASSETS.ticketBannerUrl,
     qrisImageUrl: DEFAULT_ASSETS.qrisImageUrl,
@@ -102,6 +112,12 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
     usedTicketCodes: ['NNHDP', 'UUJ3X', 'WXRIV'],
     invoices: [],
     products: [],
+    storeStatus: createDefaultStoreStatus(),
+    vouches: [],
+    transcripts: [],
+    promoConfig: createDefaultPromoConfig(),
+    promoCodes: [],
+    customerProfiles: {},
     warnings: {},
     modCases: [],
     autoMod: {
@@ -297,6 +313,12 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
       memberRoleId: existing.ticket?.memberRoleId || base.ticket.memberRoleId,
       purchaseLogChannelId:
         existing.ticket?.purchaseLogChannelId || base.ticket.purchaseLogChannelId,
+      vouchChannelId: existing.ticket?.vouchChannelId ?? '',
+      transcriptChannelId: existing.ticket?.transcriptChannelId ?? '',
+      dmTranscript: existing.ticket?.dmTranscript ?? true,
+      purchaseWelcomeEnabled: existing.ticket?.purchaseWelcomeEnabled ?? true,
+      purchaseWelcomeMessage:
+        existing.ticket?.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
     },
     autoMod: {
       ...base.autoMod,
@@ -320,6 +342,18 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     products: Array.isArray(existing.products) ? existing.products : [],
     warnings: existing.warnings ?? {},
     modCases: Array.isArray(existing.modCases) ? existing.modCases : [],
+    storeStatus: {
+      ...createDefaultStoreStatus(),
+      ...(existing.storeStatus ?? {}),
+    },
+    vouches: Array.isArray(existing.vouches) ? existing.vouches : [],
+    transcripts: Array.isArray(existing.transcripts) ? existing.transcripts : [],
+    promoConfig: {
+      ...createDefaultPromoConfig(),
+      ...(existing.promoConfig ?? {}),
+    },
+    promoCodes: Array.isArray(existing.promoCodes) ? existing.promoCodes : [],
+    customerProfiles: existing.customerProfiles ?? {},
   };
   store.guilds[guildId] = merged;
   return merged;

@@ -69,8 +69,8 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
   const [rolePanelDescription, setRolePanelDescription] = useState(
     'Klik tombol di bawah untuk mengambil atau melepas role pilihanmu.'
   );
-  const [rolePanelItems, setRolePanelItems] = useState<Array<{ roleId: string; label: string; emoji: string }>>([
-    { roleId: '', label: '', emoji: '' },
+  const [rolePanelItems, setRolePanelItems] = useState<Array<{ roleId: string; label: string; emoji: string; removeRoleId: string }>>([
+    { roleId: '', label: '', emoji: '', removeRoleId: '' },
   ]);
   const [rolePanelBusy, setRolePanelBusy] = useState(false);
   const [rolePanelFeedback, setRolePanelFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -1020,7 +1020,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                     setIsDirty(false);
                     setFeedback(null);
                     setSelectedGuildId(nextId);
-                    setRolePanelItems([{ roleId: '', label: '', emoji: '' }]);
+                    setRolePanelItems([{ roleId: '', label: '', emoji: '', removeRoleId: '' }]);
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
                 >
@@ -1529,7 +1529,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                     type="button"
                     onClick={() =>
                       setRolePanelItems((prev) =>
-                        prev.length >= 10 ? prev : [...prev, { roleId: '', label: '', emoji: '' }]
+                        prev.length >= 10 ? prev : [...prev, { roleId: '', label: '', emoji: '', removeRoleId: '' }]
                       )
                     }
                     disabled={rolePanelItems.length >= 10}
@@ -1541,64 +1541,88 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                 </div>
 
                 {rolePanelItems.map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      maxLength={8}
-                      value={item.emoji}
-                      onChange={(e) =>
-                        setRolePanelItems((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, emoji: e.target.value } : row))
-                        )
-                      }
-                      placeholder="🎉"
-                      className="w-11 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-center text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                    />
-                    <select
-                      value={item.roleId}
-                      onChange={(e) => {
-                        const rId = e.target.value;
-                        const roleObj = roles.find((r) => r.id === rId);
-                        setRolePanelItems((prev) =>
-                          prev.map((row, i) =>
-                            i === idx
-                              ? { ...row, roleId: rId, label: row.label || roleObj?.name || '' }
-                              : row
+                  <div key={idx} className="space-y-1.5 rounded-lg border border-slate-800/80 bg-slate-950/50 p-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        maxLength={8}
+                        value={item.emoji}
+                        onChange={(e) =>
+                          setRolePanelItems((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, emoji: e.target.value } : row))
                           )
-                        );
-                      }}
-                      className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                    >
-                      <option value="">Pilih role...</option>
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          @{r.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      maxLength={40}
-                      value={item.label}
-                      onChange={(e) =>
-                        setRolePanelItems((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
-                        )
-                      }
-                      placeholder="Label"
-                      className="w-24 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                    />
-                    {rolePanelItems.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRolePanelItems((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        className="rounded-md p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                        placeholder="🎉"
+                        className="w-11 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-center text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      />
+                      <select
+                        value={item.roleId}
+                        onChange={(e) => {
+                          const rId = e.target.value;
+                          const roleObj = roles.find((r) => r.id === rId);
+                          const savedRemove = scopedGuildData?.rolePanelRemoveMap?.[rId] ?? '';
+                          setRolePanelItems((prev) =>
+                            prev.map((row, i) =>
+                              i === idx
+                                ? { ...row, roleId: rId, label: row.label || roleObj?.name || '', removeRoleId: row.removeRoleId || savedRemove }
+                                : row
+                            )
+                          );
+                        }}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
                       >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
+                        <option value="">Pilih role...</option>
+                        {roles.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            @{r.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        maxLength={40}
+                        value={item.label}
+                        onChange={(e) =>
+                          setRolePanelItems((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, label: e.target.value } : row))
+                          )
+                        }
+                        placeholder="Label"
+                        className="w-24 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      />
+                      {rolePanelItems.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRolePanelItems((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="rounded-md p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 pl-1">
+                      <span className="shrink-0 text-[11px] text-slate-400">Cabut otomatis:</span>
+                      <select
+                        value={item.removeRoleId}
+                        onChange={(e) =>
+                          setRolePanelItems((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, removeRoleId: e.target.value } : row))
+                          )
+                        }
+                        className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+                      >
+                        <option value="">Tidak ada role yang dicabut</option>
+                        {roles
+                          .filter((r) => r.id !== item.roleId)
+                          .map((r) => (
+                            <option key={r.id} value={r.id}>
+                              @{r.name}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1649,7 +1673,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                   setFeedback(null);
                   setProductFeedback(null);
                   setSelectedGuildId(nextId);
-                  setRolePanelItems([{ roleId: '', label: '', emoji: '' }]);
+                  setRolePanelItems([{ roleId: '', label: '', emoji: '', removeRoleId: '' }]);
                 }}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
               >

@@ -10,11 +10,20 @@ const testDataDirectory = path.join(os.tmpdir(), `vienna-bot-tests-${process.pid
 process.env.VIENNA_DATA_PATH = path.join(testDataDirectory, 'guilds.json');
 
 import { buildViennaSlashCommands } from '../bot/commands.ts';
+import { buildAnnouncementPayloads } from '../bot/announce.ts';
+import {
+  buildSalesCsv,
+  buildVouchEmbed,
+  computeSalesSummary,
+  formatTicketTranscript,
+  renderPurchaseWelcomeMessage,
+} from '../bot/storeSuite.ts';
 import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildVerifyContainer,
   cleanupDuplicateOrphanTicketChannel,
+  cleanupDuplicateQrisMessages,
   getEffectiveSellerRef,
   handleButton,
   handleGuildMemberAdd,
@@ -66,6 +75,7 @@ import {
   interleaveTracksBySource,
   isAutoplayCandidatePlayable,
   isFullLengthSoundCloudTrack,
+  isRecoverableVoiceSocketError,
   isShortPreviewTitle,
   markTrackUnplayable,
   parseSpotifyEmbedHtml,
@@ -927,7 +937,8 @@ test('legacy ticket/verify/payment buttons defer immediately and handle raw API 
   assert.match(String(createdChannels[0].name), /^purchase-buyerraw-/);
   assert.match(String(editReplyPayload?.content), /Tiket Anda berhasil dibuat/);
   assert.equal(gData.activeTickets.length, 1);
-  assert.equal(channelSends.length, 1);
+  assert.equal(channelSends.length, 2);
+  assert.match(String(channelSends[1].content ?? ''), /<@buyer-raw>/);
 
   // Clicking again while active ticket exists hits 1-ticket restriction via editReply
   let restrictedEdit: Record<string, unknown> | undefined;
@@ -1208,8 +1219,9 @@ test('/pricelist publishes interactive Buy button that auto-creates a purchase t
   assert.match(String(createdChannels[0].name), /^purchase-buyernine-/);
   assert.equal(createdChannels[0].parent, 'cat-purchase-1');
   assert.match(String(buyReply?.content), /<#ticket-auto-1>/);
-  assert.equal(ticketMessages.length, 1);
+  assert.equal(ticketMessages.length, 2);
   assert.match(JSON.stringify(ticketMessages[0].components), /Starter Pack/);
+  assert.match(String(ticketMessages[1].content ?? ''), /<@buyer-99>/);
 });
 
 test('handleMessageCreate deduplicates identical message IDs so cara order auto-reply sends only once', async () => {
@@ -1494,7 +1506,8 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
   };
   await handleButton(client as never, buyInt as never, ctx);
   assert.match(String(buyReply?.content), /<#ticket-prod-1>/);
-  assert.equal(ticketChannelMsgs.length, 1);
+  assert.equal(ticketChannelMsgs.length, 2);
+  assert.match(String(ticketChannelMsgs[1].content ?? ''), /<@buyer-comp>/);
   const welcomeJson = JSON.stringify((ticketChannelMsgs[0].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
   assert.match(welcomeJson, /FORMAT PEMBELIAN/);
   assert.match(welcomeJson, /COMP-01/);
@@ -1532,12 +1545,12 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
     ctx
   );
 
-  assert.equal(ticketChannelMsgs.length, 2);
-  const qrisCardJson = JSON.stringify((ticketChannelMsgs[1].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
+  assert.equal(ticketChannelMsgs.length, 3);
+  const qrisCardJson = JSON.stringify((ticketChannelMsgs[2].components as Array<{ toJSON: () => unknown }>)[0].toJSON());
   assert.match(qrisCardJson, /QRIS PAYMENT/);
   assert.match(qrisCardJson, /Completed Pack \[COMP-01\]/);
   assert.match(qrisCardJson, /vienna_qris_submit:/);
-  assert.equal((ticketChannelMsgs[1].files as unknown[]).length, 1);
+  assert.equal((ticketChannelMsgs[2].files as unknown[]).length, 1);
   assert.ok(fetchedUrls.includes('https://cdn.example/seller-own-qris.png'));
   assert.ok(!fetchedUrls.includes('https://cdn.example/server-default-qris.png'));
   assert.match(qrisCardJson, /QRIS Penanggung Jawab Produk/);
@@ -3258,6 +3271,7 @@ test('role:toggle button adds missing role, removes existing role, and rejects i
   const client = makeMockClient();
   const roleId = '123456789012345678';
   const managedRoleId = '123456789012345679';
+  const removeRoleId = '1530908020848984195';
   const guildId = '111222333444555666';
 
   const memberRoleSet = new Set<string>();
@@ -3267,6 +3281,7 @@ test('role:toggle button adds missing role, removes existing role, and rejects i
   const rolesMap = new Map([
     [roleId, { id: roleId, name: 'VIP', managed: false, position: 2 }],
     [managedRoleId, { id: managedRoleId, name: 'BotRole', managed: true, position: 1 }],
+    [removeRoleId, { id: removeRoleId, name: 'Imigran Gelap', managed: false, position: 1 }],
   ]);
 
   const member = {
@@ -3349,6 +3364,17 @@ test('role:toggle button adds missing role, removes existing role, and rejects i
   const invalidInt = makeButtonInt('role:toggle:not-a-snowflake');
   await handleButton(client as never, invalidInt as never, ctx);
   assert.match(invalidInt._getMessages().join(' '), /tidak valid/i);
+
+  // 5. Auto-remove mapped role when granting role
+  const gData = ensureGuildData(ctx.getStore(), guildId);
+  gData.rolePanelRemoveMap = { [roleId]: removeRoleId };
+  memberRoleSet.clear();
+  memberRoleSet.add(removeRoleId);
+  const autoRemInt = makeButtonInt(`role:toggle:${roleId}`);
+  await handleButton(client as never, autoRemInt as never, ctx);
+  assert.equal(memberRoleSet.has(roleId), true);
+  assert.equal(memberRoleSet.has(removeRoleId), false);
+  assert.match(autoRemInt._getMessages().join(' '), /otomatis dicabut/i);
 });
 
 test('guild qrisImageUrl overrides QRIS_IMAGE_URL env and 40060 claim conflict prevents duplicate ticket, QRIS, ACC, and close actions', async () => {
@@ -3563,6 +3589,580 @@ test('syncActiveTicketsWithDiscord detects live tickets and cleanupDuplicateOrph
   assert.deepEqual(deleted, ['ch-orphan']);
 });
 
+test('cleanupDuplicateQrisMessages keeps only the smallest snowflake QRIS card and ignores unrelated messages', async () => {
+  const now = Date.now();
+  const deleted: string[] = [];
+  let keptId = '';
+  const qrisCard = (customId: string) => ({
+    components: [{ content: '## ୨୧ QRIS PAYMENT' }, { custom_id: customId }],
+  });
+  const msgs = new Map([
+    [
+      '1586000000000000100',
+      {
+        id: '1586000000000000100',
+        author: { id: 'bot-1' },
+        createdTimestamp: now,
+        components: qrisCard('vienna_qris_acc:cdb5776b').components,
+        delete: async () => {
+          deleted.push('1586000000000000100');
+        },
+      },
+    ],
+    [
+      '1586000000000000200',
+      {
+        id: '1586000000000000200',
+        author: { id: 'bot-1' },
+        createdTimestamp: now + 300,
+        components: qrisCard('vienna_qris_acc:d1618867').components,
+        delete: async () => {
+          deleted.push('1586000000000000200');
+        },
+      },
+    ],
+    [
+      '1586000000000000250',
+      {
+        id: '1586000000000000250',
+        author: { id: 'other-bot' },
+        createdTimestamp: now + 400,
+        components: qrisCard('vienna_qris_acc:other').components,
+        delete: async () => {
+          deleted.push('1586000000000000250');
+        },
+      },
+    ],
+  ]);
 
+  const removed = await cleanupDuplicateQrisMessages({
+    channel: {
+      id: 'ch-qris',
+      send: async () => ({ id: '0' }),
+      messages: { fetch: async () => msgs },
+    },
+    botUserId: 'bot-1',
+    referenceTimestamp: now,
+    onKeptId: (id) => {
+      keptId = id;
+    },
+  });
+
+  assert.deepEqual(removed, ['1586000000000000200']);
+  assert.deepEqual(deleted, ['1586000000000000200']);
+  assert.equal(keptId, '1586000000000000100');
+});
+
+test('Submit Payment Proof allows buyer/@Member with stale invoice ID fallback, attaches prior proof image, and direct uploads post ACC review card', async () => {
+  const ctx = createRuntimeContext();
+  const gData = ensureGuildData(ctx.getStore(), 'g-proof-fix');
+  gData.verify.verifyRoleId = '1530904606589063224';
+  gData.ticket.memberRoleId = '1555831898562101268'; // Stale old-server role ID
+
+  const buyerId = 'buyer-ziaoupow';
+  const chId = 'ch-purchase-proof';
+  const inv = {
+    id: 'e588cb60',
+    ticketCode: '3wo7v',
+    channelId: chId,
+    invoiceMessageId: 'm-qris-1',
+    reviewMessageId: null,
+    buyerId,
+    submittedById: null,
+    product: 'Robux 500 [RBXI-005]',
+    amount: 100000,
+    proofUrl: null,
+    status: 'unpaid' as const,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  gData.invoices.push(inv);
+  gData.activeTickets.push({
+    code: '3wo7v',
+    channelId: chId,
+    userId: buyerId,
+    username: 'ziaoupow',
+    type: 'purchase',
+    sellerUserId: 'seller-1',
+    sellerName: '@linuxsamp',
+    createdAt: Date.now(),
+  });
+
+  const sentToChannel: Array<Record<string, unknown>> = [];
+  const replies: string[] = [];
+  const buyerMember = {
+    id: buyerId,
+    roles: { cache: new Map([['1530904606589063224', { id: '1530904606589063224' }]]) },
+    permissions: { has: () => false },
+  };
+  const guild = { id: 'g-proof-fix', name: 'Linux Store' };
+  const client = { user: { id: 'bot-1' } };
+
+  // 1. Clicking Submit Payment Proof with an ID from another instance still finds unpaid channel invoice
+  //    AND automatically attaches the already-uploaded certificate image!
+  const priorImgMsg = {
+    id: 'm-cert-1',
+    author: { id: buyerId },
+    createdTimestamp: Date.now(),
+    attachments: new Map([
+      ['a1', { url: 'https://cdn.example.com/sertifikat.jpg', name: 'sertifikat.jpg', contentType: 'image/jpeg' }],
+    ]),
+  };
+  const btnInt = {
+    customId: 'vienna_qris_submit:other-instance-id',
+    guild,
+    guildId: guild.id,
+    channelId: chId,
+    channel: {
+      id: chId,
+      name: 'purchase-ziaoupow-3wo7v',
+      send: async (payload: Record<string, unknown>) => {
+        sentToChannel.push(payload);
+        return { id: 'm-review-1' };
+      },
+      messages: { fetch: async () => new Map([[priorImgMsg.id, priorImgMsg]]) },
+    },
+    user: { id: buyerId, username: 'ziaoupow', tag: 'ziaoupow#0001' },
+    member: buyerMember,
+    deferred: false,
+    replied: false,
+    deferReply: async function () {
+      this.deferred = true;
+    },
+    editReply: async function (payload: { content?: string }) {
+      replies.push(String(payload.content ?? ''));
+    },
+    reply: async function (payload: { content?: string }) {
+      this.replied = true;
+      replies.push(String(payload.content ?? ''));
+    },
+  };
+
+  await handleButton(client as never, btnInt as never, ctx);
+  assert.equal(inv.status, 'pending');
+  assert.equal(inv.proofUrl, 'https://cdn.example.com/sertifikat.jpg');
+  assert.equal(sentToChannel.length, 1);
+  assert.match(JSON.stringify(sentToChannel[0].components), /vienna_qris_acc:e588cb60/);
+  assert.match(JSON.stringify(sentToChannel[0].components), /vienna_qris_deny:e588cb60/);
+  assert.match(replies.join(' '), /berhasil dikirim/i);
+
+  // 2. Direct image upload in a fresh unpaid purchase ticket (without clicking button first)
+  //    automatically posts the review card with ACC Produk + Deny Payment buttons.
+  const inv2 = {
+    ...inv,
+    id: 'inv-direct-2',
+    ticketCode: 'dir02',
+    channelId: 'ch-direct-2',
+    proofUrl: null,
+    reviewMessageId: null,
+    status: 'unpaid' as const,
+  };
+  gData.invoices.push(inv2);
+  const directReplies: Array<Record<string, unknown>> = [];
+  await handleMessageCreate(
+    client as never,
+    {
+      id: 'msg-direct-proof-2',
+      guild,
+      guildId: guild.id,
+      channelId: 'ch-direct-2',
+      channel: { id: 'ch-direct-2', name: 'purchase-ziaoupow-dir02', send: async () => ({ id: 'x' }) },
+      author: { id: buyerId, tag: 'ziaoupow#0001', bot: false },
+      member: buyerMember,
+      content: '',
+      attachments: new Map([
+        ['att2', { url: 'https://cdn.example.com/bukti2.png', name: 'bukti2.png', contentType: 'image/png' }],
+      ]),
+      embeds: [],
+      mentions: { users: { size: 0 }, roles: { size: 0 } },
+      reply: async (payload: Record<string, unknown>) => {
+        directReplies.push(payload);
+        return { id: 'm-review-2' };
+      },
+    } as never,
+    ctx
+  );
+  assert.equal(inv2.status, 'pending');
+  assert.equal(inv2.proofUrl, 'https://cdn.example.com/bukti2.png');
+  assert.equal(directReplies.length, 1);
+  assert.match(JSON.stringify(directReplies[0].components), /vienna_qris_acc:inv-direct-2/);
+  assert.match(JSON.stringify(directReplies[0].components), /vienna_qris_deny:inv-direct-2/);
+});
+
+test('isRecoverableVoiceSocketError detects UDP IP discovery/socket disconnects and ignores non-network errors', () => {
+  assert.equal(isRecoverableVoiceSocketError('Cannot perform IP discovery - socket closed'), true);
+  assert.equal(isRecoverableVoiceSocketError('read ECONNRESET'), true);
+  assert.equal(isRecoverableVoiceSocketError('WebSocket connection aborted'), true);
+  assert.equal(isRecoverableVoiceSocketError('UDP timeout while sending packet'), true);
+  assert.equal(isRecoverableVoiceSocketError('Invalid volume value'), false);
+  assert.equal(isRecoverableVoiceSocketError(''), false);
+});
+
+test('buildAnnouncementPayloads handles text-only, image-only, top/bottom banners in unified card, and safe mentions', () => {
+  // Reject empty announcement
+  const emptyRes = buildAnnouncementPayloads({ title: '', message: '', imageRef: '' });
+  assert.equal(emptyRes.ok, false);
+
+  // Text only (unified Components V2 card)
+  const textOnly = buildAnnouncementPayloads({
+    message: 'Toko buka kembali.',
+    asEmbed: true,
+    embedColor: 0x4f46e5,
+    mentionMode: 'none',
+  });
+  assert.equal(textOnly.ok, true);
+  if (textOnly.ok) {
+    assert.equal(textOnly.payloads.length, 1);
+    assert.equal(textOnly.payloads[0].flags, MessageFlags.IsComponentsV2);
+    assert.equal(textOnly.payloads[0].components?.length, 1);
+    const json = JSON.stringify(textOnly.payloads[0].components?.[0].toJSON());
+    assert.match(json, /Toko buka kembali/);
+    assert.doesNotMatch(json, /attachment:\/\//);
+    assert.deepEqual(textOnly.payloads[0].allowedMentions, { parse: [] });
+  }
+
+  // Image only (unified card)
+  const imgOnly = buildAnnouncementPayloads({
+    imageRef: 'attachment://announcement-banner.png',
+    asEmbed: true,
+    files: [{ name: 'announcement-banner.png' }],
+  });
+  assert.equal(imgOnly.ok, true);
+  if (imgOnly.ok) {
+    assert.equal(imgOnly.payloads.length, 1);
+    assert.equal(imgOnly.payloads[0].flags, MessageFlags.IsComponentsV2);
+    assert.match(
+      JSON.stringify(imgOnly.payloads[0].components?.[0].toJSON()),
+      /attachment:\/\/announcement-banner\.png/
+    );
+  }
+
+  // Banner ABOVE text (unified single card: media gallery appears BEFORE text display)
+  const topCard = buildAnnouncementPayloads({
+    message: 'Diskon 50% hari ini!',
+    imageRef: 'attachment://banner.png',
+    bannerPosition: 'top',
+    asEmbed: true,
+    mentionMode: 'everyone',
+    files: [{ name: 'banner.png' }],
+  });
+  assert.equal(topCard.ok, true);
+  if (topCard.ok) {
+    assert.equal(topCard.payloads.length, 1);
+    assert.equal(topCard.payloads[0].flags, MessageFlags.IsComponentsV2);
+    assert.equal(topCard.payloads[0].content, undefined);
+    assert.deepEqual(topCard.payloads[0].allowedMentions, { parse: ['everyone'] });
+    assert.equal(topCard.payloads[0].components?.length, 2);
+    assert.match(JSON.stringify(topCard.payloads[0].components?.[0].toJSON()), /@everyone/);
+    const containerJson = JSON.stringify(topCard.payloads[0].components?.[1].toJSON());
+    assert.ok(
+      containerJson.indexOf('attachment://banner.png') < containerJson.indexOf('Diskon 50% hari ini!'),
+      'Banner must appear BEFORE text inside the unified card'
+    );
+  }
+
+  // Banner ABOVE text (plain): 2 ordered messages (banner first, text second)
+  const topPlain = buildAnnouncementPayloads({
+    message: 'Halo semua!',
+    imageRef: 'attachment://banner.png',
+    bannerPosition: 'top',
+    asEmbed: false,
+    mentionMode: 'role',
+    mentionRoleId: '1530904606589063224',
+    files: [{ name: 'banner.png' }],
+  });
+  assert.equal(topPlain.ok, true);
+  if (topPlain.ok) {
+    assert.equal(topPlain.payloads.length, 2);
+    assert.equal(topPlain.payloads[0].content, '<@&1530904606589063224>');
+    assert.deepEqual(topPlain.payloads[0].allowedMentions, { parse: [], roles: ['1530904606589063224'] });
+    assert.equal(topPlain.payloads[1].content, 'Halo semua!');
+    assert.deepEqual(topPlain.payloads[1].allowedMentions, { parse: [] });
+  }
+
+  // Banner BELOW text (unified single card: text display appears BEFORE media gallery + footer)
+  const bottomCard = buildAnnouncementPayloads({
+    message: 'Versi baru tersedia.',
+    imageRef: 'attachment://banner.png',
+    bannerPosition: 'bottom',
+    asEmbed: true,
+    footerText: 'Linux Store',
+    files: [{ name: 'banner.png' }],
+  });
+  assert.equal(bottomCard.ok, true);
+  if (bottomCard.ok) {
+    assert.equal(bottomCard.payloads.length, 1);
+    assert.equal(bottomCard.payloads[0].flags, MessageFlags.IsComponentsV2);
+    const containerJson = JSON.stringify(bottomCard.payloads[0].components?.[0].toJSON());
+    assert.ok(
+      containerJson.indexOf('Versi baru tersedia.') < containerJson.indexOf('attachment://banner.png'),
+      'Text must appear BEFORE banner inside the unified card'
+    );
+    assert.ok(containerJson.indexOf('Linux Store') > containerJson.indexOf('attachment://banner.png'));
+  }
+});
+
+test('storeSuite helpers render welcome message, transcript, sales summary, safe CSV, and vouch embed', () => {
+  const welcome = renderPurchaseWelcomeMessage(
+    'Halo {user} tiket #{kode} produk {produk} PJ {penjual} status {status_toko}',
+    {
+      userId: '123456789012345678',
+      ticketCode: 'LS-001',
+      productName: 'Robux 500',
+      sellerLabel: 'Admin Budi',
+      isOpen: false,
+    }
+  );
+  assert.match(welcome, /<@123456789012345678>/);
+  assert.match(welcome, /LS-001/);
+  assert.match(welcome, /Robux 500/);
+  assert.match(welcome, /Admin Budi/);
+  assert.match(welcome, /TUTUP/);
+
+  const transcript = formatTicketTranscript({
+    guildName: 'Linux Store',
+    channelName: 'ticket-ls-001',
+    ticketCode: 'LS-001',
+    ticketType: 'purchase',
+    buyerId: '123456789012345678',
+    closedByTag: 'admin#0',
+    closedAt: 1_700_000_000_000,
+    messages: [
+      { createdTimestamp: 1_700_000_000_000, author: { tag: 'admin#0', bot: false }, content: 'Siap diproses' },
+      { createdTimestamp: 1_699_999_990_000, author: { tag: 'buyer#0', bot: false }, content: 'Halo min mau beli' },
+    ],
+  });
+  assert.equal(transcript.messageCount, 2);
+  assert.equal(transcript.fileName, 'transkrip-ls-001.txt');
+  assert.ok(
+    transcript.content.indexOf('Halo min mau beli') < transcript.content.indexOf('Siap diproses'),
+    'Transcript messages should be chronologically ordered'
+  );
+
+  const now = Date.now();
+  const invoices = [
+    {
+      id: 'inv-1',
+      ticketCode: 'LS-001',
+      channelId: 'ch-1',
+      invoiceMessageId: 'm-1',
+      reviewMessageId: null,
+      buyerId: 'buyer-1',
+      submittedById: 'buyer-1',
+      product: 'Robux 500',
+      amount: 50000,
+      sellerName: 'Budi',
+      proofUrl: null,
+      status: 'paid' as const,
+      createdAt: now - 1000,
+      updatedAt: now - 1000,
+    },
+    {
+      id: 'inv-2',
+      ticketCode: 'LS-002',
+      channelId: 'ch-2',
+      invoiceMessageId: 'm-2',
+      reviewMessageId: null,
+      buyerId: 'buyer-2',
+      submittedById: 'buyer-2',
+      product: '=SUM(A1:A2)',
+      amount: 75000,
+      sellerName: 'Siti',
+      proofUrl: null,
+      status: 'paid' as const,
+      createdAt: now - 10 * 24 * 60 * 60 * 1000,
+      updatedAt: now - 10 * 24 * 60 * 60 * 1000,
+    },
+    {
+      id: 'inv-3',
+      ticketCode: 'LS-003',
+      channelId: 'ch-3',
+      invoiceMessageId: 'm-3',
+      reviewMessageId: null,
+      buyerId: 'buyer-3',
+      submittedById: null,
+      product: 'Pending Item',
+      amount: 99999,
+      proofUrl: null,
+      status: 'pending' as const,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  const summary = computeSalesSummary(invoices, now);
+  assert.equal(summary.today.count, 1);
+  assert.equal(summary.today.revenue, 50000);
+  assert.equal(summary.last7d.revenue, 50000);
+  assert.equal(summary.last30d.count, 2);
+  assert.equal(summary.total.revenue, 125000);
+  assert.equal(summary.bySeller.length, 2);
+
+  const csv = buildSalesCsv(invoices);
+  assert.match(csv, /"'=SUM\(A1:A2\)"/, 'Formula-starting CSV cell must be prefixed with apostrophe');
+  assert.doesNotMatch(csv, /Pending Item/);
+
+  const vouchJson = buildVouchEmbed(
+    {
+      id: 'v-1',
+      invoiceId: 'inv-1',
+      ticketCode: 'LS-001',
+      buyerId: 'buyer-1',
+      buyerTag: 'buyer#0',
+      product: 'Robux 500',
+      amount: 50000,
+      rating: 5,
+      review: 'Mantap cepat!',
+      createdAt: now,
+    },
+    'Linux Store'
+  ).toJSON();
+  assert.match(vouchJson.title ?? '', /5\/5/);
+  assert.match(vouchJson.description ?? '', /Mantap cepat!/);
+});
+
+test('46. Promo & Retensi Pembeli: validasi diskon, anti dobel-promo, poin loyalitas idempoten, VIP role, dan embed', async () => {
+  const {
+    applyPromoCodeToInvoice,
+    awardLoyaltyForPaidInvoice,
+    buildLoyaltyTopEmbed,
+    buildPromoCardEmbed,
+    ensurePromoConfig,
+    renderFollowUpMessage,
+  } = await import('../bot/promo.ts');
+  const { createDefaultGuildData } = await import('../bot/store.ts');
+
+  const gData = createDefaultGuildData('guild-promo');
+  const cfg = ensurePromoConfig(gData);
+  cfg.pointsPerRupiah = 10_000;
+  cfg.silverThreshold = 100_000;
+  cfg.goldThreshold = 300_000;
+  cfg.sultanThreshold = 1_000_000;
+  cfg.rewardRoleId = '999888777666555444';
+  cfg.rewardMinSpent = 150_000;
+
+  const now = Date.now();
+  gData.promoCodes = [
+    {
+      code: 'HEMAT20',
+      discountType: 'percent',
+      discountValue: 20,
+      minOrder: 50_000,
+      maxUses: 1,
+      usedCount: 0,
+      expiresAt: now + 86_400_000,
+      active: true,
+      createdAt: now,
+    },
+    {
+      code: 'POTONG15K',
+      discountType: 'fixed',
+      discountValue: 15_000,
+      minOrder: 0,
+      maxUses: 0,
+      usedCount: 0,
+      expiresAt: null,
+      active: true,
+      createdAt: now,
+    },
+    {
+      code: 'EXPIRED',
+      discountType: 'percent',
+      discountValue: 10,
+      minOrder: 0,
+      maxUses: 0,
+      usedCount: 0,
+      expiresAt: now - 1000,
+      active: true,
+      createdAt: now,
+    },
+  ];
+
+  type TestInvoice = import('../src/types.ts').QrisInvoice;
+  const invSmall: TestInvoice = {
+    id: 'inv-small',
+    ticketCode: 'LS-100',
+    channelId: 'ch-p1',
+    invoiceMessageId: 'm-p1',
+    reviewMessageId: null,
+    buyerId: 'buyer-a',
+    submittedById: 'buyer-a',
+    product: 'Topup Kecil',
+    amount: 30_000,
+    proofUrl: null,
+    status: 'unpaid',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const rejectMin = applyPromoCodeToInvoice(gData, 'HEMAT20', invSmall, now);
+  assert.equal(rejectMin.ok, false);
+  const rejectExp = applyPromoCodeToInvoice(gData, 'EXPIRED', invSmall, now);
+  assert.equal(rejectExp.ok, false);
+
+  const okFixed = applyPromoCodeToInvoice(gData, 'potong15k', invSmall, now);
+  assert.equal(okFixed.ok, true);
+  assert.equal(invSmall.originalAmount, 30_000);
+  assert.equal(invSmall.discountAmount, 15_000);
+  assert.equal(invSmall.amount, 15_000);
+  assert.equal(invSmall.appliedPromoCode, 'POTONG15K');
+
+  const invBig: TestInvoice = {
+    id: 'inv-big',
+    ticketCode: 'LS-101',
+    channelId: 'ch-p2',
+    invoiceMessageId: 'm-p2',
+    reviewMessageId: null,
+    buyerId: 'buyer-a',
+    submittedById: 'buyer-a',
+    product: 'Robux Besar',
+    amount: 200_000,
+    proofUrl: null,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const okPct = applyPromoCodeToInvoice(gData, 'HEMAT20', invBig, now);
+  assert.equal(okPct.ok, true);
+  assert.equal(invBig.discountAmount, 40_000);
+  assert.equal(invBig.amount, 160_000);
+  // Anti dobel-promo on same invoice
+  const rejectDup = applyPromoCodeToInvoice(gData, 'POTONG15K', invBig, now);
+  assert.equal(rejectDup.ok, false);
+
+  // Quota exhausted (maxUses = 1)
+  const invQuota = { ...invBig, id: 'inv-quota', appliedPromoCode: undefined, originalAmount: undefined, discountAmount: undefined, amount: 100_000 };
+  const rejectQuota = applyPromoCodeToInvoice(gData, 'HEMAT20', invQuota, now);
+  assert.equal(rejectQuota.ok, false);
+
+  // Loyalty idempotency + VIP role trigger
+  invBig.status = 'paid';
+  const award1 = awardLoyaltyForPaidInvoice(gData, invBig, 'buyerA#0', now);
+  assert.equal(award1.awarded, true);
+  assert.equal(award1.pointsEarned, 16);
+  assert.equal(award1.tier, 'Silver');
+  assert.equal(award1.shouldGrantVipRole, true);
+
+  // Second call on same invoice must NOT double-award points
+  const award2 = awardLoyaltyForPaidInvoice(gData, invBig, 'buyerA#0', now);
+  assert.equal(award2.awarded, false);
+  assert.equal(gData.customerProfiles?.['buyer-a']?.points, 16);
+  assert.equal(gData.customerProfiles?.['buyer-a']?.paidCount, 1);
+
+  const followUp = renderFollowUpMessage(undefined, {
+    serverName: 'Linux Store',
+    product: 'Robux Besar',
+    ticketCode: 'LS-101',
+    pointsEarned: 16,
+    totalPoints: 16,
+    tier: 'Silver',
+    activePromoCode: 'POTONG15K',
+  });
+  assert.match(followUp, /POTONG15K/);
+  assert.match(followUp, /\+16 poin/);
+
+  const promoEmbed = buildPromoCardEmbed(gData.promoCodes[0], 'Linux Store').toJSON();
+  assert.match(promoEmbed.title ?? '', /HEMAT20/);
+  const topEmbed = buildLoyaltyTopEmbed(gData.customerProfiles, cfg, 'Linux Store').toJSON();
+  assert.match(topEmbed.description ?? '', /buyer-a/);
+});
 
 

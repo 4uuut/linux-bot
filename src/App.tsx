@@ -6,20 +6,24 @@ import { ModerationTab } from './components/ModerationTab';
 import { CommandsTab } from './components/CommandsTab';
 import { RespondersTab } from './components/RespondersTab';
 import { AnnounceTab } from './components/AnnounceTab';
+import { StoreSuiteTab } from './components/StoreSuiteTab';
+import { PromoRetentionTab } from './components/PromoRetentionTab';
 import { SettingsTab } from './components/SettingsTab';
 import { VercelBridgeTab } from './components/VercelBridgeTab';
 import { MusicTab } from './components/MusicTab';
 import type { DashboardPayload } from './types';
 
-type TabKey = 'overview' | 'music' | 'store' | 'moderation' | 'commands' | 'announce' | 'vercel' | 'settings';
+type TabKey = 'overview' | 'music' | 'store' | 'reports' | 'promo' | 'moderation' | 'commands' | 'announce' | 'vercel' | 'settings';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: 'Ringkasan' },
   { key: 'music', label: 'Musik & Voice' },
   { key: 'store', label: 'Toko & Tiket' },
+  { key: 'reports', label: 'Toko & Laporan' },
+  { key: 'promo', label: 'Promo & Retensi' },
   { key: 'moderation', label: 'Moderasi' },
   { key: 'commands', label: 'Perintah' },
-  { key: 'announce', label: 'Siaran' },
+  { key: 'announce', label: 'Pengumuman' },
   { key: 'vercel', label: 'Koneksi Vercel' },
   { key: 'settings', label: 'Pengaturan' },
 ];
@@ -210,6 +214,12 @@ export default function App() {
                 guildData={data.guildData}
                 onRefresh={fetchStatus}
               />
+            )}
+            {activeTab === 'reports' && (
+              <StoreSuiteTab status={data.status} onRefresh={fetchStatus} />
+            )}
+            {activeTab === 'promo' && (
+              <PromoRetentionTab status={data.status} onRefresh={fetchStatus} />
             )}
             {activeTab === 'moderation' && (
               <ModerationTab
