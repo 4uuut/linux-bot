@@ -684,5 +684,89 @@ export function buildViennaSlashCommands() {
             opt.setName('semua').setDescription('Centang true untuk reset semua member di server ini').setRequired(false)
           )
       ),
+
+    new SlashCommandBuilder()
+      .setName('giveaway')
+      .setDescription('Giveaway Weighted Fair-Draw (Bonus Role Level, Invite & Pembeli Setia)')
+      .addSubcommand((sub) =>
+        sub
+          .setName('buat')
+          .setDescription('Buat giveaway baru dengan bonus tiket & auto-undian (khusus Admin)')
+          .addStringOption((opt) =>
+            opt.setName('hadiah').setDescription('Nama hadiah giveaway (mis: 200 Robux / Voucher)').setRequired(true)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('durasi_menit').setDescription('Durasi dalam menit (1 - 43200)').setMinValue(1).setMaxValue(43200).setRequired(true)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('pemenang').setDescription('Jumlah pemenang (default 1)').setMinValue(1).setMaxValue(20).setRequired(false)
+          )
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel tempat kartu giveaway dikirim (default channel ini)')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(false)
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('mode_hadiah')
+              .setDescription('Jenis pengiriman hadiah otomatis')
+              .setRequired(false)
+              .addChoices(
+                { name: 'Custom / Klaim Tiket', value: 'custom' },
+                { name: 'Auto DM Voucher Diskon Robux', value: 'robux_voucher' },
+                { name: 'Auto Berikan Role', value: 'role' }
+              )
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('nominal_voucher').setDescription('Potongan Rupiah jika mode voucher (default 5000)').setMinValue(100).setRequired(false)
+          )
+          .addRoleOption((opt) =>
+            opt.setName('role_hadiah').setDescription('Role yang diberikan jika mode Auto Role').setRequired(false)
+          )
+          .addRoleOption((opt) =>
+            opt.setName('role_wajib').setDescription('Role wajib untuk ikut giveaway (opsional)').setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('min_level').setDescription('Syarat minimal Level XP (opsional)').setMinValue(0).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('min_invite').setDescription('Syarat minimal jumlah invite (opsional)').setMinValue(0).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('min_order').setDescription('Syarat minimal transaksi ACC (opsional)').setMinValue(0).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('bonus_pembeli').setDescription('Bonus tiket untuk pembeli setia (default 2)').setMinValue(0).setMaxValue(20).setRequired(false)
+          )
+          .addIntegerOption((opt) =>
+            opt.setName('klaim_menit').setDescription('Batas waktu klaim hadiah dalam menit (default 30)').setMinValue(0).setMaxValue(2880).setRequired(false)
+          )
+          .addStringOption((opt) =>
+            opt.setName('banner').setDescription('URL gambar banner hadiah https:// (opsional)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub.setName('list').setDescription('Lihat daftar giveaway aktif & selesai di server ini')
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('end')
+          .setDescription('Akhiri giveaway lebih awal & undi pemenang sekarang (khusus Admin)')
+          .addStringOption((opt) => opt.setName('id').setDescription('ID giveaway (mis: a1b2c3d4)').setRequired(true))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('reroll')
+          .setDescription('Undi ulang pemenang giveaway yang sudah selesai (khusus Admin)')
+          .addStringOption((opt) => opt.setName('id').setDescription('ID giveaway').setRequired(true))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('batal')
+          .setDescription('Batalkan giveaway aktif (khusus Admin)')
+          .addStringOption((opt) => opt.setName('id').setDescription('ID giveaway').setRequired(true))
+      ),
   ];
 }

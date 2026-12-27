@@ -16,6 +16,65 @@ import {
 } from './storeSuite.ts';
 import { createDefaultPromoConfig } from './promo.ts';
 import { createDefaultLevelingConfig } from './leveling.ts';
+import type {
+  BackupConfig,
+  ReminderConfig,
+  SecurityConfig,
+  WarrantyConfig,
+} from '../src/types.ts';
+
+export const DEFAULT_INVITER_TEMPLATE = [
+  '> 💎 **WELCOME TO {SERVER}** 💎',
+  '> *Tempat Top-Up Robux Cepat, Legal & Terpercaya*',
+  '',
+  '▸ **Member :** {user}',
+  '▸ **Diundang oleh :** {userinvite}',
+  '▸ **Total Invite :** {total}',
+].join('\n');
+
+export function createDefaultSecurityConfig(): SecurityConfig {
+  return {
+    blacklistEnabled: true,
+    blacklistedUsers: [],
+    minAccountAgeDays: 0,
+    blockTicketCreate: true,
+    blockPromoClaim: true,
+    blockGiveawayJoin: true,
+  };
+}
+
+export function createDefaultReminderConfig(): ReminderConfig {
+  return {
+    enabled: false,
+    remindAfterMinutes: 30,
+    unpaidRemindAfterMinutes: 20,
+    autoCloseAfterMinutes: 0,
+    remindMessage:
+      'Halo {user}, pengingat ramah: tiket/pembayaran kamu masih menunggu konfirmasi. Silakan upload bukti pembayaran atau balas pesan ini agar pesanan segera diproses!',
+  };
+}
+
+export function createDefaultWarrantyConfig(): WarrantyConfig {
+  return {
+    enabled: true,
+    channelId: '',
+    categoryId: '',
+    panelTitle: '🛡️ Pusat Klaim Hadiah & Garansi',
+    panelDescription:
+      'Menang giveaway atau mengalami kendala pada pesanan Robux? Klik tombol di bawah untuk membuka tiket klaim/garansi prioritas bersama admin kami.',
+    panelMessageId: '',
+    defaultClaimMinutes: 30,
+  };
+}
+
+export function createDefaultBackupConfig(): BackupConfig {
+  return {
+    enabled: true,
+    intervalHours: 6,
+    maxKeep: 15,
+    lastBackupAt: null,
+  };
+}
 
 export const DEFAULT_GUILD_ID =
   (process.env.DISCORD_GUILD_ID ?? '').trim() || '1512484368466182174';
@@ -47,6 +106,7 @@ export interface PersistedStore {
   sharedProducts?: SharedProduct[];
   structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeConfig?: VercelBridgeConfig;
+  backupConfig?: import('../src/types.ts').BackupConfig;
 }
 
 export function getDataFilePath(): string {
@@ -78,8 +138,7 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
     welcomeDescription: '',
     welcomeBackgroundUrl: DEFAULT_ASSETS.welcomeBackgroundUrl,
     inviterChannelId: '',
-    inviterTemplate:
-      '୨୧ · ❀ **Welcome to {server}** ❀ · ୨୧\n⌘ **Welcome :** {user}\n☸ **Invited by :** {userinvite}\n✿ **Total Invite :** {total}',
+    inviterTemplate: DEFAULT_INVITER_TEMPLATE,
     inviteCounts: {},
     verify: {
       channelId: (process.env.VERIFY_CHANNEL_ID ?? '').trim() || '1555822429580959844',
@@ -105,7 +164,7 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
         (process.env.PURCHASE_LOG_CHANNEL_ID ?? '').trim() || '1562754967499182131',
       vouchChannelId: '',
       transcriptChannelId: '',
-      dmTranscript: true,
+      dmTranscript: false,
       purchaseWelcomeEnabled: true,
       purchaseWelcomeMessage: DEFAULT_PURCHASE_WELCOME_TEMPLATE,
     },
@@ -125,6 +184,11 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
     levelingConfig: createDefaultLevelingConfig(),
     levelProfiles: {},
     levelLogs: [],
+    giveaways: [],
+    securityConfig: createDefaultSecurityConfig(),
+    reminderConfig: createDefaultReminderConfig(),
+    warrantyConfig: createDefaultWarrantyConfig(),
+    flashSales: [],
     warnings: {},
     modCases: [],
     autoMod: {
@@ -152,6 +216,7 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
 }
 
 export const DEFAULT_STORE: PersistedStore = {
+  backupConfig: createDefaultBackupConfig(),
   settings: {
     prefix: '!',
     presenceStatus: 'online',
@@ -260,6 +325,10 @@ export function loadStore(): PersistedStore {
         ...DEFAULT_STORE.bridgeConfig!,
         ...(parsed.bridgeConfig ?? {}),
       },
+      backupConfig: {
+        ...createDefaultBackupConfig(),
+        ...(parsed.backupConfig ?? {}),
+      },
     };
     if (Object.keys(loaded.guilds).length === 0) {
       ensureGuildData(loaded, DEFAULT_GUILD_ID);
@@ -324,7 +393,7 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
         existing.ticket?.purchaseLogChannelId || base.ticket.purchaseLogChannelId,
       vouchChannelId: existing.ticket?.vouchChannelId ?? '',
       transcriptChannelId: existing.ticket?.transcriptChannelId ?? '',
-      dmTranscript: existing.ticket?.dmTranscript ?? true,
+      dmTranscript: false,
       purchaseWelcomeEnabled: existing.ticket?.purchaseWelcomeEnabled ?? true,
       purchaseWelcomeMessage:
         existing.ticket?.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
@@ -363,6 +432,22 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     },
     promoCodes: Array.isArray(existing.promoCodes) ? existing.promoCodes : [],
     customerProfiles: existing.customerProfiles ?? {},
+    securityConfig: {
+      ...createDefaultSecurityConfig(),
+      ...(existing.securityConfig ?? {}),
+      blacklistedUsers: Array.isArray(existing.securityConfig?.blacklistedUsers)
+        ? existing.securityConfig.blacklistedUsers
+        : [],
+    },
+    reminderConfig: {
+      ...createDefaultReminderConfig(),
+      ...(existing.reminderConfig ?? {}),
+    },
+    warrantyConfig: {
+      ...createDefaultWarrantyConfig(),
+      ...(existing.warrantyConfig ?? {}),
+    },
+    flashSales: Array.isArray(existing.flashSales) ? existing.flashSales : [],
     levelingConfig: {
       ...createDefaultLevelingConfig(),
       ...(existing.levelingConfig ?? {}),
@@ -377,6 +462,7 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     },
     levelProfiles: existing.levelProfiles ?? {},
     levelLogs: Array.isArray(existing.levelLogs) ? existing.levelLogs : [],
+    giveaways: Array.isArray(existing.giveaways) ? existing.giveaways : [],
   };
   store.guilds[guildId] = merged;
   return merged;

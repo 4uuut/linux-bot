@@ -62,12 +62,42 @@ import {
   parseTicketChannelName,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
+  renderInviterText,
   resolveSellerMember,
+  runDueGiveawaysTick,
   runVoiceXpTick,
   sanitizeSellerName,
   syncActiveTicketsWithDiscord,
   syncGuildInviteCache,
 } from './bot/handlers.ts';
+import {
+  DEFAULT_INVITER_TEMPLATE,
+  buildFlashSaleEmbed,
+  buildWarrantyPanelPayload,
+  computeGuildAnalytics,
+  createFlashSaleRecord,
+  createStoreBackup,
+  deleteStoreBackup,
+  ensureBackupConfig,
+  ensureFlashSales,
+  ensureReminderConfig,
+  ensureSecurityConfig,
+  ensureWarrantyConfig,
+  listStoreBackups,
+  readStoreBackup,
+  runFlashSalesTick,
+  runScheduledBackupTick,
+  runTicketRemindersTick,
+} from './bot/ops.ts';
+import {
+  MAX_GIVEAWAYS_PER_GUILD,
+  buildGiveawayButtons,
+  buildGiveawayEmbed,
+  createGiveawayRecord,
+  ensureGiveaways,
+  finalizeGiveaway,
+  getTotalTickets,
+} from './bot/giveaway.ts';
 import {
   adjustMemberXpOrPoints,
   assignEligibleLevelRoles,
@@ -2699,7 +2729,7 @@ app.get('/api/bot/store-suite', (req: Request, res: Response) => {
     ticketSettings: {
       vouchChannelId: gData.ticket.vouchChannelId ?? '',
       transcriptChannelId: gData.ticket.transcriptChannelId ?? '',
-      dmTranscript: gData.ticket.dmTranscript !== false,
+      dmTranscript: false,
       purchaseWelcomeEnabled: gData.ticket.purchaseWelcomeEnabled !== false,
       purchaseWelcomeMessage: gData.ticket.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
     },
@@ -2878,9 +2908,7 @@ app.put('/api/bot/store-suite/settings', (req: Request, res: Response) => {
     }
     gData.ticket.transcriptChannelId = val;
   }
-  if (typeof body.dmTranscript === 'boolean') {
-    gData.ticket.dmTranscript = body.dmTranscript;
-  }
+  gData.ticket.dmTranscript = false;
   if (typeof body.purchaseWelcomeEnabled === 'boolean') {
     gData.ticket.purchaseWelcomeEnabled = body.purchaseWelcomeEnabled;
   }
@@ -2926,7 +2954,7 @@ app.put('/api/bot/store-suite/settings', (req: Request, res: Response) => {
     ticketSettings: {
       vouchChannelId: gData.ticket.vouchChannelId ?? '',
       transcriptChannelId: gData.ticket.transcriptChannelId ?? '',
-      dmTranscript: gData.ticket.dmTranscript !== false,
+      dmTranscript: false,
       purchaseWelcomeEnabled: gData.ticket.purchaseWelcomeEnabled !== false,
       purchaseWelcomeMessage: gData.ticket.purchaseWelcomeMessage ?? DEFAULT_PURCHASE_WELCOME_TEMPLATE,
     },
@@ -3515,6 +3543,785 @@ app.post('/api/bot/leveling/reset', (req: Request, res: Response) => {
   triggerAutoPushIfEnabled();
   pushLog('level', 'Seluruh data Level & XP server di-reset', guildId);
   res.json({ ok: true });
+});
+
+function sanitizeHttpUrl(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString().slice(0, 600);
+  } catch {
+    return '';
+  }
+}
+
+app.get('/api/bot/giveaways', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const list = ensureGiveaways(gData)
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const activeCount = list.filter((g) => g.status === 'active').length;
+  const endedCount = list.filter((g) => g.status === 'ended').length;
+  const totalParticipants = list.reduce((sum, g) => sum + g.entries.length, 0);
+  const totalTickets = list.reduce((sum, g) => sum + getTotalTickets(g), 0);
+  res.json({
+    guildId,
+    giveaways: list,
+    stats: {
+      activeCount,
+      endedCount,
+      totalCount: list.length,
+      totalParticipants,
+      totalTickets,
+    },
+  });
+});
+
+app.post('/api/bot/giveaways', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  if (!channelId || !/^\d{15,25}$/.test(channelId)) {
+    res.status(400).json({ error: 'Pilih channel tujuan Discord yang valid.' });
+    return;
+  }
+  if (!title) {
+    res.status(400).json({ error: 'Judul / hadiah giveaway wajib diisi.' });
+    return;
+  }
+  const rawMode = typeof body.prizeMode === 'string' ? body.prizeMode : 'custom';
+  const prizeMode =
+    rawMode === 'robux_voucher' || rawMode === 'role' ? rawMode : 'custom';
+  const prizeRoleId = typeof body.prizeRoleId === 'string' ? body.prizeRoleId.trim() : '';
+  if (prizeMode === 'role' && !/^\d{15,25}$/.test(prizeRoleId)) {
+    res.status(400).json({ error: 'Untuk mode Auto Role, pilih Role Hadiah yang valid.' });
+    return;
+  }
+  const rawDuration = Number(body.durationMinutes);
+  const durationMinutes = Number.isFinite(rawDuration) ? Math.max(1, Math.min(60 * 24 * 30, Math.round(rawDuration))) : 60;
+  const rawWinners = Number(body.winnerCount);
+  const winnerCount = Number.isFinite(rawWinners) ? Math.max(1, Math.min(20, Math.floor(rawWinners))) : 1;
+
+  const bonusRolesInput = Array.isArray(body.bonusRoles) ? body.bonusRoles : [];
+  const bonusRoles = bonusRolesInput
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const roleId = typeof obj.roleId === 'string' ? obj.roleId.trim() : '';
+      const roleName = typeof obj.roleName === 'string' ? obj.roleName.trim().slice(0, 60) : '';
+      const bonusTickets = Math.max(1, Math.min(20, Math.floor(Number(obj.bonusTickets) || 1)));
+      if (!/^\d{15,25}$/.test(roleId) || !roleName) return null;
+      return { roleId, roleName, bonusTickets };
+    })
+    .filter((v): v is { roleId: string; roleName: string; bonusTickets: number } => Boolean(v))
+    .slice(0, 10);
+
+  const gData = ensureGuildData(store, guildId);
+  const list = ensureGiveaways(gData);
+  const hostId = client?.user?.id ?? 'dashboard';
+  const hostTag = client?.user?.tag ?? 'Dashboard Admin';
+
+  const gw = createGiveawayRecord({
+    guildId,
+    channelId,
+    title,
+    description: typeof body.description === 'string' ? body.description : '',
+    bannerUrl: sanitizeHttpUrl(body.bannerUrl),
+    durationMinutes,
+    winnerCount,
+    prizeMode,
+    voucherDiscount: body.voucherDiscount !== undefined ? Number(body.voucherDiscount) : undefined,
+    voucherMinOrder: body.voucherMinOrder !== undefined ? Number(body.voucherMinOrder) : undefined,
+    prizeRoleId: prizeMode === 'role' ? prizeRoleId : undefined,
+    requiredRoleId: typeof body.requiredRoleId === 'string' ? body.requiredRoleId.trim() : undefined,
+    minLevel: Number(body.minLevel) || 0,
+    minInvites: Number(body.minInvites) || 0,
+    minPaidOrders: Number(body.minPaidOrders) || 0,
+    buyerBonusTickets: body.buyerBonusTickets !== undefined ? Number(body.buyerBonusTickets) : 2,
+    invitesPerBonusTicket: body.invitesPerBonusTicket !== undefined ? Number(body.invitesPerBonusTicket) : 3,
+    levelRoleMultiplierEnabled: body.levelRoleMultiplierEnabled !== false,
+    bonusRoles,
+    claimMinutes: body.claimMinutes !== undefined ? Number(body.claimMinutes) : 30,
+    hostId,
+    hostTag,
+  });
+
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot Discord belum online, tidak bisa mengirim kartu giveaway.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const ch = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  if (!ch || !ch.isTextBased() || !('send' in ch)) {
+    res.status(400).json({ error: 'Channel tujuan tidak mendukung pesan teks.' });
+    return;
+  }
+
+  try {
+    const sent = await ch.send({
+      embeds: [buildGiveawayEmbed(gw, guild.name)],
+      components: [buildGiveawayButtons(gw)],
+      allowedMentions: { parse: [] },
+    });
+    gw.messageId = sent.id;
+  } catch (err) {
+    res.status(500).json({
+      error: `Gagal mengirim kartu giveaway ke Discord: ${err instanceof Error ? err.message : 'izin kurang'}`,
+    });
+    return;
+  }
+
+  list.unshift(gw);
+  if (list.length > MAX_GIVEAWAYS_PER_GUILD) {
+    gData.giveaways = list.slice(0, MAX_GIVEAWAYS_PER_GUILD);
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('giveaway', `Giveaway dibuat: ${gw.title} (#${gw.id})`, `${winnerCount} pemenang · ${durationMinutes} menit`);
+  res.json({ ok: true, giveaway: gw });
+});
+
+app.post('/api/bot/giveaways/:id/end', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId ?? req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const gw = ensureGiveaways(gData).find((item) => item.id === id);
+  if (!gw) {
+    res.status(404).json({ error: 'Giveaway tidak ditemukan.' });
+    return;
+  }
+  if (gw.status !== 'active') {
+    res.status(400).json({ error: 'Giveaway ini sudah berakhir atau dibatalkan.' });
+    return;
+  }
+  const guild = client?.guilds.cache.get(guildId) ?? (await client?.guilds.fetch(guildId).catch(() => null)) ?? null;
+  const result = await finalizeGiveaway({ gw, gData, guild, reroll: false });
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('giveaway', `Giveaway diundi manual: ${gw.title} (#${gw.id})`, `${result.winners.length} pemenang · ${result.fairSeedHash}`);
+  res.json({ ok: true, giveaway: gw, ...result });
+});
+
+app.post('/api/bot/giveaways/:id/reroll', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId ?? req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const gw = ensureGiveaways(gData).find((item) => item.id === id);
+  if (!gw) {
+    res.status(404).json({ error: 'Giveaway tidak ditemukan.' });
+    return;
+  }
+  if (gw.status !== 'ended') {
+    res.status(400).json({ error: 'Hanya giveaway yang sudah selesai yang bisa di-reroll.' });
+    return;
+  }
+  const guild = client?.guilds.cache.get(guildId) ?? (await client?.guilds.fetch(guildId).catch(() => null)) ?? null;
+  const result = await finalizeGiveaway({ gw, gData, guild, reroll: true });
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('giveaway', `Giveaway di-reroll: ${gw.title} (#${gw.id})`, `${result.winners.length} pemenang baru · ${result.fairSeedHash}`);
+  res.json({ ok: true, giveaway: gw, ...result });
+});
+
+app.post('/api/bot/giveaways/:id/cancel', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId ?? req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const gw = ensureGiveaways(gData).find((item) => item.id === id);
+  if (!gw) {
+    res.status(404).json({ error: 'Giveaway tidak ditemukan.' });
+    return;
+  }
+  gw.status = 'cancelled';
+  gw.endedAt = Date.now();
+  const guild = client?.guilds.cache.get(guildId) ?? (await client?.guilds.fetch(guildId).catch(() => null)) ?? null;
+  if (guild && gw.messageId) {
+    try {
+      const ch = guild.channels.cache.get(gw.channelId) ?? (await guild.channels.fetch(gw.channelId).catch(() => null));
+      if (ch && ch.isTextBased() && 'messages' in ch) {
+        const msg = await ch.messages.fetch(gw.messageId).catch(() => null);
+        if (msg && 'edit' in msg) {
+          await msg.edit({
+            embeds: [buildGiveawayEmbed(gw, guild.name)],
+            components: [buildGiveawayButtons(gw)],
+          }).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Ignore edit failures
+    }
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('giveaway', `Giveaway dibatalkan: ${gw.title} (#${gw.id})`, guildId);
+  res.json({ ok: true, giveaway: gw });
+});
+
+app.delete('/api/bot/giveaways/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId ?? (req.body as Record<string, unknown> | undefined)?.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const list = ensureGiveaways(gData);
+  const idx = list.findIndex((item) => item.id === id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Giveaway tidak ditemukan.' });
+    return;
+  }
+  const [removed] = list.splice(idx, 1);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('giveaway', `Giveaway dihapus dari daftar: ${removed.title} (#${removed.id})`, guildId);
+  res.json({ ok: true, deletedId: id });
+});
+
+// ========================
+// Inviter Tracker Editor
+// ========================
+app.get('/api/bot/inviter', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const topInviters = Object.entries(gData.inviteCounts ?? {})
+    .map(([userId, invites]) => ({ userId, invites }))
+    .filter((x) => x.invites > 0)
+    .sort((a, b) => b.invites - a.invites)
+    .slice(0, 15);
+  res.json({
+    guildId,
+    inviterChannelId: gData.inviterChannelId ?? '',
+    inviterTemplate: gData.inviterTemplate || DEFAULT_INVITER_TEMPLATE,
+    defaultTemplate: DEFAULT_INVITER_TEMPLATE,
+    topInviters,
+  });
+});
+
+app.put('/api/bot/inviter', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  if (typeof body.inviterChannelId === 'string') {
+    const ch = body.inviterChannelId.trim();
+    if (ch && !/^\d{15,25}$/.test(ch)) {
+      res.status(400).json({ error: 'Channel ID Inviter tidak valid.' });
+      return;
+    }
+    gData.inviterChannelId = ch;
+  }
+  if (typeof body.inviterTemplate === 'string') {
+    const tpl = body.inviterTemplate.trim();
+    gData.inviterTemplate = (tpl || DEFAULT_INVITER_TEMPLATE).slice(0, 1500);
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('welcome', 'Template Inviter Tracker diperbarui', guildId);
+  res.json({
+    ok: true,
+    inviterChannelId: gData.inviterChannelId,
+    inviterTemplate: gData.inviterTemplate,
+  });
+});
+
+app.post('/api/bot/inviter/test', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const targetChannelId =
+    typeof body.channelId === 'string' && /^\d{15,25}$/.test(body.channelId.trim())
+      ? body.channelId.trim()
+      : gData.inviterChannelId;
+  if (!targetChannelId) {
+    res.status(400).json({ error: 'Pilih channel Inviter Log terlebih dahulu.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server tidak ditemukan.' });
+    return;
+  }
+  const ch = guild.channels.cache.get(targetChannelId) ?? (await guild.channels.fetch(targetChannelId).catch(() => null));
+  if (!ch || !ch.isTextBased() || !('send' in ch)) {
+    res.status(400).json({ error: 'Channel tidak mendukung pesan teks.' });
+    return;
+  }
+  const tpl =
+    typeof body.inviterTemplate === 'string' && body.inviterTemplate.trim()
+      ? body.inviterTemplate.trim()
+      : gData.inviterTemplate || DEFAULT_INVITER_TEMPLATE;
+  const botId = client.user?.id ?? '0';
+  const rendered = renderInviterText(tpl, { id: botId, guild: { name: guild.name } }, botId, 3);
+  await ch.send({
+    content: rendered,
+    allowedMentions: { parse: [] },
+  });
+  res.json({ ok: true, preview: rendered });
+});
+
+// ========================
+// Security: Blacklist & Anti-Alt
+// ========================
+app.get('/api/bot/security', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  res.json({ guildId, config: ensureSecurityConfig(gData) });
+});
+
+app.put('/api/bot/security', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureSecurityConfig(gData);
+  if (typeof body.blacklistEnabled === 'boolean') cfg.blacklistEnabled = body.blacklistEnabled;
+  if (body.minAccountAgeDays !== undefined) {
+    cfg.minAccountAgeDays = Math.max(0, Math.min(3650, Math.floor(Number(body.minAccountAgeDays) || 0)));
+  }
+  if (typeof body.blockTicketCreate === 'boolean') cfg.blockTicketCreate = body.blockTicketCreate;
+  if (typeof body.blockPromoClaim === 'boolean') cfg.blockPromoClaim = body.blockPromoClaim;
+  if (typeof body.blockGiveawayJoin === 'boolean') cfg.blockGiveawayJoin = body.blockGiveawayJoin;
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('security', 'Pengaturan Anti-Alt & Blacklist diperbarui', `Min umur akun: ${cfg.minAccountAgeDays} hari`);
+  res.json({ ok: true, config: cfg });
+});
+
+app.post('/api/bot/security/blacklist', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  if (!/^\d{15,25}$/.test(userId)) {
+    res.status(400).json({ error: 'Discord User ID harus 15–25 digit angka.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureSecurityConfig(gData);
+  const existing = cfg.blacklistedUsers.find((b) => b.userId === userId);
+  if (existing) {
+    existing.reason = reason;
+    existing.addedAt = Date.now();
+  } else {
+    cfg.blacklistedUsers.unshift({
+      userId,
+      reason,
+      addedBy: 'Dashboard Admin',
+      addedAt: Date.now(),
+    });
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('security', `User masuk blacklist: ${userId}`, reason || 'Tanpa alasan');
+  res.json({ ok: true, config: cfg });
+});
+
+app.delete('/api/bot/security/blacklist/:userId', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const userId = String(req.params.userId ?? '').trim();
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureSecurityConfig(gData);
+  cfg.blacklistedUsers = cfg.blacklistedUsers.filter((b) => b.userId !== userId);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('security', `User dihapus dari blacklist: ${userId}`, guildId);
+  res.json({ ok: true, config: cfg });
+});
+
+// ========================
+// Ticket Auto-Reminders
+// ========================
+app.get('/api/bot/reminders', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  res.json({ guildId, config: ensureReminderConfig(gData) });
+});
+
+app.put('/api/bot/reminders', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureReminderConfig(gData);
+  if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
+  if (body.remindAfterMinutes !== undefined) {
+    cfg.remindAfterMinutes = Math.max(5, Math.min(10080, Math.floor(Number(body.remindAfterMinutes) || 30)));
+  }
+  if (body.unpaidRemindAfterMinutes !== undefined) {
+    cfg.unpaidRemindAfterMinutes = Math.max(5, Math.min(10080, Math.floor(Number(body.unpaidRemindAfterMinutes) || 20)));
+  }
+  if (body.autoCloseAfterMinutes !== undefined) {
+    cfg.autoCloseAfterMinutes = Math.max(0, Math.min(20160, Math.floor(Number(body.autoCloseAfterMinutes) || 0)));
+  }
+  if (typeof body.remindMessage === 'string' && body.remindMessage.trim()) {
+    cfg.remindMessage = body.remindMessage.trim().slice(0, 600);
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('reminder', 'Pengaturan Auto-Reminder tiket diperbarui', cfg.enabled ? `Aktif (${cfg.remindAfterMinutes} mnt)` : 'Nonaktif');
+  res.json({ ok: true, config: cfg });
+});
+
+// ========================
+// Warranty & Claim Panel
+// ========================
+app.get('/api/bot/warranty', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  res.json({ guildId, config: ensureWarrantyConfig(gData) });
+});
+
+app.put('/api/bot/warranty', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureWarrantyConfig(gData);
+  if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
+  if (typeof body.channelId === 'string') cfg.channelId = body.channelId.trim();
+  if (typeof body.categoryId === 'string') cfg.categoryId = body.categoryId.trim();
+  if (typeof body.panelTitle === 'string' && body.panelTitle.trim()) cfg.panelTitle = body.panelTitle.trim().slice(0, 120);
+  if (typeof body.panelDescription === 'string' && body.panelDescription.trim()) cfg.panelDescription = body.panelDescription.trim().slice(0, 1200);
+  if (body.defaultClaimMinutes !== undefined) {
+    cfg.defaultClaimMinutes = Math.max(5, Math.min(2880, Math.floor(Number(body.defaultClaimMinutes) || 30)));
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, config: cfg });
+});
+
+app.post('/api/bot/warranty/panel', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureWarrantyConfig(gData);
+  const channelId =
+    typeof body.channelId === 'string' && /^\d{15,25}$/.test(body.channelId.trim())
+      ? body.channelId.trim()
+      : cfg.channelId;
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih channel tujuan panel garansi & klaim.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server tidak ditemukan.' });
+    return;
+  }
+  const ch = guild.channels.cache.get(channelId) ?? (await guild.channels.fetch(channelId).catch(() => null));
+  if (!ch || !ch.isTextBased() || !('send' in ch)) {
+    res.status(400).json({ error: 'Channel tidak mendukung pesan teks.' });
+    return;
+  }
+  cfg.channelId = channelId;
+  const sent = await ch.send(buildWarrantyPanelPayload(cfg, guild.name));
+  cfg.panelMessageId = sent.id;
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('warranty', 'Panel Klaim Hadiah & Garansi dikirim ke Discord', `#${channelId}`);
+  res.json({ ok: true, messageId: sent.id, config: cfg });
+});
+
+// ========================
+// Flash Sale Scheduler
+// ========================
+app.get('/api/bot/flash-sales', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  res.json({
+    guildId,
+    products: gData.products.map((p) => ({ code: p.code, name: p.name, price: p.price })),
+    flashSales: ensureFlashSales(gData).slice().sort((a, b) => b.createdAt - a.createdAt),
+  });
+});
+
+app.post('/api/bot/flash-sales', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const now = Date.now();
+  const startsAt = body.startsAt ? Number(new Date(String(body.startsAt)).getTime()) : now;
+  const durationMinutes = Math.max(1, Math.min(60 * 24 * 14, Math.round(Number(body.durationMinutes) || 60)));
+  const endsAt = body.endsAt
+    ? Number(new Date(String(body.endsAt)).getTime())
+    : Math.max(startsAt, now) + durationMinutes * 60_000;
+
+  const created = createFlashSaleRecord({
+    gData,
+    productCode: typeof body.productCode === 'string' ? body.productCode : '',
+    salePrice: Number(body.salePrice),
+    channelId: typeof body.channelId === 'string' ? body.channelId : '',
+    announce: body.announce !== false,
+    startsAt: Number.isFinite(startsAt) ? startsAt : now,
+    endsAt,
+    now,
+  });
+  if (!created.ok) {
+    res.status(400).json({ error: created.error });
+    return;
+  }
+  // If scheduled for right now, kick off immediately!
+  await runFlashSalesTick({
+    client,
+    store,
+    onLog: (cat, title, detail) => pushLog(cat, title, detail),
+    now,
+  });
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, flashSale: created.item });
+});
+
+app.post('/api/bot/flash-sales/:id/end', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId ?? req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const item = ensureFlashSales(gData).find((f) => f.id === id);
+  if (!item) {
+    res.status(404).json({ error: 'Flash sale tidak ditemukan.' });
+    return;
+  }
+  if (item.status === 'active') {
+    const prod = gData.products.find((p) => p.code.toUpperCase() === item.productCode.toUpperCase());
+    if (prod) {
+      prod.price = item.originalPrice;
+      prod.updatedAt = Date.now();
+    }
+    if (client && item.announce && item.channelId) {
+      const guild = client.guilds.cache.get(guildId);
+      const ch = guild?.channels.cache.get(item.channelId);
+      if (guild && ch && ch.isTextBased() && 'send' in ch) {
+        await ch.send({
+          embeds: [buildFlashSaleEmbed(item, 'ended', guild.name)],
+          allowedMentions: { parse: [] },
+        }).catch(() => undefined);
+      }
+    }
+  }
+  item.status = 'ended';
+  item.endedAt = Date.now();
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('flashsale', `Flash sale dihentikan manual: ${item.productName}`, guildId);
+  res.json({ ok: true, flashSale: item });
+});
+
+app.delete('/api/bot/flash-sales/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const id = String(req.params.id ?? '').trim();
+  const gData = ensureGuildData(store, guildId);
+  const list = ensureFlashSales(gData);
+  const target = list.find((f) => f.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Flash sale tidak ditemukan.' });
+    return;
+  }
+  if (target.status === 'active') {
+    const prod = gData.products.find((p) => p.code.toUpperCase() === target.productCode.toUpperCase());
+    if (prod) {
+      prod.price = target.originalPrice;
+      prod.updatedAt = Date.now();
+    }
+  }
+  gData.flashSales = list.filter((f) => f.id !== id);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, deletedId: id });
+});
+
+// ========================
+// Analytics (Peak Hours & Conversion)
+// ========================
+app.get('/api/bot/analytics', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  res.json(computeGuildAnalytics(guildId, gData));
+});
+
+// ========================
+// Auto-Backup & Restore
+// ========================
+app.get('/api/bot/backups', (_req: Request, res: Response) => {
+  res.json({
+    config: ensureBackupConfig(store),
+    backups: listStoreBackups(),
+  });
+});
+
+app.put('/api/bot/backups/settings', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const cfg = ensureBackupConfig(store);
+  if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
+  if (body.intervalHours !== undefined) {
+    cfg.intervalHours = Math.max(1, Math.min(168, Math.floor(Number(body.intervalHours) || 6)));
+  }
+  if (body.maxKeep !== undefined) {
+    cfg.maxKeep = Math.max(3, Math.min(100, Math.floor(Number(body.maxKeep) || 15)));
+  }
+  saveStore(store);
+  pushLog('backup', 'Jadwal auto-backup diperbarui', cfg.enabled ? `Tiap ${cfg.intervalHours} jam (simpan maks ${cfg.maxKeep})` : 'Nonaktif');
+  res.json({ ok: true, config: cfg });
+});
+
+app.post('/api/bot/backups', (_req: Request, res: Response) => {
+  const info = createStoreBackup(store, 'manual');
+  saveStore(store);
+  pushLog('backup', `Backup manual dibuat: ${info.name}`, `${Math.round(info.sizeBytes / 1024)} KB`);
+  res.json({ ok: true, backup: info, backups: listStoreBackups(), config: ensureBackupConfig(store) });
+});
+
+app.get('/api/bot/backups/:name/download', (req: Request, res: Response) => {
+  const name = String(req.params.name ?? '').trim();
+  const read = readStoreBackup(name);
+  if (!read.ok) {
+    res.status(404).json({ error: read.error });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', `attachment; filename="${path.basename(read.path)}"`);
+  res.sendFile(read.path);
+});
+
+app.post('/api/bot/backups/:name/restore', (req: Request, res: Response) => {
+  const name = String(req.params.name ?? '').trim();
+  const read = readStoreBackup(name);
+  if (!read.ok) {
+    res.status(404).json({ error: read.error });
+    return;
+  }
+  // Safety snapshot before restoring
+  createStoreBackup(store, 'pre-restore');
+  const parsed = read.data;
+  if (parsed.settings && typeof parsed.settings === 'object') {
+    store.settings = { ...store.settings, ...parsed.settings };
+  }
+  if (Array.isArray(parsed.commands)) store.commands = parsed.commands;
+  if (Array.isArray(parsed.autoResponders)) store.autoResponders = parsed.autoResponders;
+  if (parsed.guilds && typeof parsed.guilds === 'object') store.guilds = parsed.guilds;
+  if (Array.isArray(parsed.sharedProducts)) store.sharedProducts = parsed.sharedProducts;
+  if (parsed.structureSnapshots && typeof parsed.structureSnapshots === 'object') {
+    store.structureSnapshots = parsed.structureSnapshots;
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('backup', `Database dipulihkan dari backup: ${name}`, 'Snapshot pre-restore tersimpan otomatis');
+  res.json({ ok: true, restored: name, backups: listStoreBackups() });
+});
+
+app.delete('/api/bot/backups/:name', (req: Request, res: Response) => {
+  const name = String(req.params.name ?? '').trim();
+  const ok = deleteStoreBackup(name);
+  if (!ok) {
+    res.status(404).json({ error: 'File backup tidak ditemukan.' });
+    return;
+  }
+  pushLog('backup', `Backup dihapus: ${name}`, 'manual');
+  res.json({ ok: true, backups: listStoreBackups() });
 });
 
 app.put('/api/bot/promo/settings', (req: Request, res: Response) => {
@@ -4290,6 +5097,48 @@ app.post('/api/bot/music/control', async (req: Request, res: Response) => {
 
 let selfPingTimer: ReturnType<typeof setInterval> | null = null;
 let voiceXpTimer: ReturnType<typeof setInterval> | null = null;
+let giveawayTimer: ReturnType<typeof setInterval> | null = null;
+let opsTimer: ReturnType<typeof setInterval> | null = null;
+
+function startOpsLoop(): void {
+  if (opsTimer) clearInterval(opsTimer);
+  opsTimer = setInterval(() => {
+    void runFlashSalesTick({
+      client,
+      store,
+      onLog: (cat, title, detail) => pushLog(cat, title, detail),
+    }).catch(() => undefined);
+    try {
+      const created = runScheduledBackupTick(store);
+      if (created) {
+        pushLog('backup', `Auto-backup tersimpan: ${created.name}`, `${Math.round(created.sizeBytes / 1024)} KB`);
+      }
+    } catch {
+      // Ignore transient backup error
+    }
+    if (client && botState === 'online') {
+      void runTicketRemindersTick({
+        client,
+        store,
+        onLog: (cat, title, detail) => pushLog(cat, title, detail),
+      }).catch(() => undefined);
+    }
+  }, 60 * 1000);
+  if (typeof (opsTimer as { unref?: () => void }).unref === 'function') {
+    (opsTimer as { unref: () => void }).unref();
+  }
+}
+
+function startGiveawayLoop(): void {
+  if (giveawayTimer) clearInterval(giveawayTimer);
+  giveawayTimer = setInterval(() => {
+    if (!client || botState !== 'online') return;
+    void runDueGiveawaysTick(client, runtimeCtx).catch(() => undefined);
+  }, 15 * 1000);
+  if (typeof (giveawayTimer as { unref?: () => void }).unref === 'function') {
+    (giveawayTimer as { unref: () => void }).unref();
+  }
+}
 
 function startVoiceXpLoop(): void {
   if (voiceXpTimer) clearInterval(voiceXpTimer);
@@ -4339,12 +5188,16 @@ async function bootstrap(): Promise<void> {
     pushLog('system', `Keep-alive server aktif di port ${PORT}`, 'Siap menerima health check 24/7');
     startSelfKeepAliveLoop();
     startVoiceXpLoop();
+    startGiveawayLoop();
+    startOpsLoop();
     void startDiscordBot(false);
   });
 
   const shutdown = async () => {
     if (selfPingTimer) clearInterval(selfPingTimer);
     if (voiceXpTimer) clearInterval(voiceXpTimer);
+    if (giveawayTimer) clearInterval(giveawayTimer);
+    if (opsTimer) clearInterval(opsTimer);
     await destroyDiscordClient();
     httpServer.close(() => process.exit(0));
   };

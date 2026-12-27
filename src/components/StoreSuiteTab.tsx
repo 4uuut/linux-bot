@@ -103,7 +103,7 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
   // Editable settings state
   const [vouchChannelId, setVouchChannelId] = useState('');
   const [transcriptChannelId, setTranscriptChannelId] = useState('');
-  const [dmTranscript, setDmTranscript] = useState(true);
+  const [dmTranscript, setDmTranscript] = useState(false);
   const [purchaseWelcomeEnabled, setPurchaseWelcomeEnabled] = useState(true);
   const [purchaseWelcomeMessage, setPurchaseWelcomeMessage] = useState('');
   const [statusChannelId, setStatusChannelId] = useState('');
@@ -161,7 +161,7 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
       setSuite(data);
       setVouchChannelId(data.ticketSettings.vouchChannelId);
       setTranscriptChannelId(data.ticketSettings.transcriptChannelId);
-      setDmTranscript(data.ticketSettings.dmTranscript);
+      setDmTranscript(false);
       setPurchaseWelcomeEnabled(data.ticketSettings.purchaseWelcomeEnabled);
       setPurchaseWelcomeMessage(data.ticketSettings.purchaseWelcomeMessage);
       setStatusChannelId(data.storeStatus.statusChannelId ?? '');
@@ -635,15 +635,6 @@ export function StoreSuiteTab({ status, onRefresh }: StoreSuiteTabProps) {
                 className="rounded border-slate-700 bg-slate-950 text-indigo-500"
               />
               Aktifkan Pesan Otomatis Sambutan saat Tiket Pembelian Dibuka
-            </label>
-            <label className="flex items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={dmTranscript}
-                onChange={(e) => setDmTranscript(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-950 text-indigo-500"
-              />
-              Kirim salinan transkrip ke DM pembeli saat tiket ditutup
             </label>
           </div>
           <textarea

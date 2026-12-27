@@ -39,6 +39,10 @@ import type {
 import { ensureGuildData, saveStore } from './store.ts';
 import type { PersistedStore } from './store.ts';
 import {
+  checkUserSecurityGate,
+  openClaimTicketChannel,
+} from './ops.ts';
+import {
   evaluateAutoModMessage,
   resolveEscalatedPunishment,
 } from './automod.ts';
@@ -131,6 +135,18 @@ import {
   postLevelLogEmbed,
   redeemShopReward,
 } from './leveling.ts';
+import {
+  MAX_GIVEAWAYS_PER_GUILD,
+  buildGiveawayButtons,
+  buildGiveawayEmbed,
+  computeWinOddsPct,
+  createGiveawayRecord,
+  ensureGiveaways,
+  evaluateGiveawayEntry,
+  finalizeGiveaway,
+  getTotalTickets,
+  registerGiveawayEntry,
+} from './giveaway.ts';
 
 interface RuntimeContext {
   getStore: () => PersistedStore;
@@ -679,11 +695,73 @@ export function renderInviterText(
   inviterId: string | null,
   totalInvites: number
 ): string {
+  const serverName = member.guild?.name ?? 'Server';
+  const inviterText = inviterId ? `<@${inviterId}>` : 'tidak diketahui';
   return template
     .replace(/\{user\}/g, `<@${member.id}>`)
-    .replace(/\{userinvite\}/g, inviterId ? `<@${inviterId}>` : 'tidak diketahui')
-    .replace(/\{total\}/g, String(totalInvites))
-    .replace(/\{server\}/g, member.guild?.name ?? 'Server');
+    .replace(/\{userinvite\}|\{inviter\}/g, inviterText)
+    .replace(/\{total\}|\{invites\}/g, String(totalInvites))
+    .replace(/\{SERVER\}/g, serverName.toUpperCase())
+    .replace(/\{server\}/g, serverName);
+}
+
+export async function notifySellerNewOrderDm(params: {
+  client: Client;
+  recipientUserId: string;
+  guildId: string;
+  guildName: string;
+  channelId: string;
+  ticketCode: string;
+  buyerId: string;
+  buyerTag: string;
+  productLabel: string;
+  amount: number;
+}): Promise<boolean> {
+  const {
+    client,
+    recipientUserId,
+    guildId,
+    guildName,
+    channelId,
+    ticketCode,
+    buyerId,
+    buyerTag,
+    productLabel,
+    amount,
+  } = params;
+  if (!recipientUserId || typeof client.users?.fetch !== 'function') return false;
+  try {
+    const recipient = await client.users.fetch(recipientUserId);
+    if (!recipient || typeof recipient.send !== 'function') return false;
+    const ticketUrl = `https://discord.com/channels/${guildId}/${channelId}`;
+    const embed = new EmbedBuilder()
+      .setColor(0x10b981)
+      .setTitle(`🛒 Pembelian Baru • #${ticketCode}`)
+      .setDescription(
+        `Ada pembelian baru di **${guildName}**!\nSilakan segera cek tiket pembelian untuk memproses pesanan ini.`
+      )
+      .addFields(
+        { name: 'Produk', value: productLabel || `Order #${ticketCode}`, inline: true },
+        {
+          name: 'Nominal',
+          value: amount > 0 ? formatRupiah(amount) : 'Cek di tiket',
+          inline: true,
+        },
+        { name: 'Pembeli', value: `<@${buyerId}> (${buyerTag})`, inline: false },
+        { name: 'Tiket', value: `<#${channelId}>\n${ticketUrl}`, inline: false }
+      )
+      .setFooter({ text: `${guildName} • Notifikasi Pembelian Baru` })
+      .setTimestamp();
+    await recipient.send({
+      content: `🛒 Ada pembelian baru **${productLabel || `#${ticketCode}`}** — silakan cek tiket: ${ticketUrl}`,
+      embeds: [embed],
+      allowedMentions: { parse: [] },
+    });
+    return true;
+  } catch {
+    // Ignore closed DMs or missing permissions so ticket flow stays smooth
+    return false;
+  }
 }
 
 export function buildPurchaseLogCard(params: {
@@ -3141,6 +3219,9 @@ export async function handleMessageCreate(
 
   // 2b. Purchase Ticket: auto-bind Kode Produk & auto-send QRIS when buyer requests QRIS/Kris
   const activeTicketInChannel = gData.activeTickets.find((t) => t.channelId === message.channelId);
+  if (activeTicketInChannel) {
+    activeTicketInChannel.lastActivityAt = Date.now();
+  }
   const channelName =
     message.channel && 'name' in message.channel && typeof message.channel.name === 'string'
       ? message.channel.name
@@ -5105,6 +5186,20 @@ export async function handleSlashCommand(
         });
         return;
       }
+      const promoSec = checkUserSecurityGate({
+        gData,
+        userId: interaction.user.id,
+        action: 'promo',
+        isAdmin: isBotModerator(member, gData),
+        now,
+      });
+      if (!promoSec.ok) {
+        await interaction.reply({
+          content: `⛔ ${promoSec.reason}`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
 
       const applied = applyPromoCodeToInvoice(gData, rawCode, inv, now);
       if (!applied.ok) {
@@ -5483,6 +5578,160 @@ export async function handleSlashCommand(
       return;
     }
   }
+
+  if (interaction.commandName === 'giveaway') {
+    const sub = interaction.options.getSubcommand(true);
+    const list = ensureGiveaways(gData);
+
+    if (sub === 'list') {
+      const shown = list.slice(0, 10);
+      if (shown.length === 0) {
+        await interaction.reply({
+          content: 'Belum ada giveaway di server ini. Admin bisa membuat lewat `/giveaway buat` atau tab **Giveaway** di dashboard.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const lines = shown.map((gw) => {
+        const statusIcon = gw.status === 'active' ? '🟢' : gw.status === 'ended' ? '🏁' : '✖️';
+        const endsUnix = Math.floor(gw.endsAt / 1000);
+        return `${statusIcon} **${gw.title}** · ID \`${gw.id}\`\n└ ${gw.entries.length} peserta (${getTotalTickets(gw)} tiket) · ${gw.status === 'active' ? `berakhir <t:${endsUnix}:R>` : `${gw.winners.length} pemenang`}`;
+      });
+      await interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0xec4899)
+            .setTitle(`🎁 Daftar Giveaway • ${guild.name}`)
+            .setDescription(lines.join('\n\n')),
+        ],
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({
+        content: 'Hanya Admin bot yang dapat membuat atau mengelola giveaway.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (sub === 'buat') {
+      const hadiah = interaction.options.getString('hadiah', true).trim();
+      const durasiMenit = interaction.options.getInteger('durasi_menit', true);
+      const pemenang = interaction.options.getInteger('pemenang') ?? 1;
+      const targetCh = interaction.options.getChannel('channel');
+      const modeHadiah = (interaction.options.getString('mode_hadiah') ?? 'custom') as 'custom' | 'robux_voucher' | 'role';
+      const nominalVoucher = interaction.options.getInteger('nominal_voucher') ?? 5000;
+      const roleHadiah = interaction.options.getRole('role_hadiah');
+      const roleWajib = interaction.options.getRole('role_wajib');
+      const minLevel = interaction.options.getInteger('min_level') ?? 0;
+      const minInvite = interaction.options.getInteger('min_invite') ?? 0;
+      const minOrder = interaction.options.getInteger('min_order') ?? 0;
+      const bonusPembeli = interaction.options.getInteger('bonus_pembeli') ?? 2;
+      const klaimMenit = interaction.options.getInteger('klaim_menit') ?? 30;
+      const banner = (interaction.options.getString('banner') ?? '').trim();
+
+      const chId = targetCh?.id ?? interaction.channelId;
+      const ch = await guild.channels.fetch(chId).catch(() => null);
+      if (!ch || !ch.isTextBased() || !('send' in ch)) {
+        await interaction.reply({ content: 'Channel tidak valid untuk mengirim giveaway.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      if (modeHadiah === 'role' && !roleHadiah) {
+        await interaction.reply({ content: 'Pilih `role_hadiah` jika menggunakan mode Auto Berikan Role.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const gw = createGiveawayRecord({
+        guildId: guild.id,
+        channelId: chId,
+        title: hadiah,
+        bannerUrl: /^https?:\/\//i.test(banner) ? banner : '',
+        durationMinutes: durasiMenit,
+        winnerCount: pemenang,
+        prizeMode: modeHadiah,
+        voucherDiscount: nominalVoucher,
+        prizeRoleId: roleHadiah?.id,
+        requiredRoleId: roleWajib?.id,
+        minLevel,
+        minInvites: minInvite,
+        minPaidOrders: minOrder,
+        buyerBonusTickets: bonusPembeli,
+        claimMinutes: klaimMenit,
+        hostId: interaction.user.id,
+        hostTag: interaction.user.tag,
+      });
+
+      const sent = await ch.send({
+        embeds: [buildGiveawayEmbed(gw, guild.name)],
+        components: [buildGiveawayButtons(gw)],
+      });
+      gw.messageId = sent && 'id' in sent ? String(sent.id) : null;
+      list.unshift(gw);
+      if (list.length > MAX_GIVEAWAYS_PER_GUILD) list.length = MAX_GIVEAWAYS_PER_GUILD;
+      saveStore(store);
+      ctx.pushLog('giveaway', `Giveaway dibuat: ${gw.title} (#${gw.id})`, `${gw.winnerCount} pemenang · ${durasiMenit} mnt`);
+
+      await interaction.reply({
+        content: `✅ Giveaway **${gw.title}** (ID \`${gw.id}\`) berhasil dikirim ke <#${chId}>!`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const gwId = (interaction.options.getString('id', true) ?? '').trim();
+    const gw = list.find((g) => g.id === gwId);
+    if (!gw) {
+      await interaction.reply({ content: `Giveaway dengan ID \`${gwId}\` tidak ditemukan.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (sub === 'batal') {
+      if (gw.status !== 'active') {
+        await interaction.reply({ content: 'Giveaway ini sudah berakhir atau dibatalkan.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      gw.status = 'cancelled';
+      gw.endedAt = Date.now();
+      saveStore(store);
+      const ch = await guild.channels.fetch(gw.channelId).catch(() => null);
+      if (ch && ch.isTextBased() && 'messages' in ch && gw.messageId) {
+        const msg = await ch.messages.fetch(gw.messageId).catch(() => null);
+        if (msg && 'edit' in msg) {
+          await msg.edit({ embeds: [buildGiveawayEmbed(gw, guild.name)], components: [buildGiveawayButtons(gw)] }).catch(() => undefined);
+        }
+      }
+      ctx.pushLog('giveaway', `Giveaway dibatalkan: #${gw.id}`, gw.title);
+      await interaction.reply({ content: `✅ Giveaway **${gw.title}** (\`${gw.id}\`) dibatalkan.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (sub === 'end' || sub === 'reroll') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const res = await finalizeGiveaway({
+        gw,
+        gData,
+        guild,
+        reroll: sub === 'reroll',
+      });
+      saveStore(store);
+      ctx.pushLog(
+        'giveaway',
+        `Giveaway ${sub === 'reroll' ? 'reroll' : 'selesai'}: ${gw.title} (#${gw.id})`,
+        `${res.winners.length} pemenang · hash ${res.fairSeedHash}`
+      );
+      await interaction.editReply({
+        content:
+          res.winners.length > 0
+            ? `✅ ${sub === 'reroll' ? 'Reroll' : 'Undian'} selesai! Pemenang: ${res.winners.map((w) => `<@${w.userId}>`).join(', ')} (Fair Hash: \`${res.fairSeedHash}\`).`
+            : 'Undian selesai, namun tidak ada peserta tersisa yang memenuhi syarat.',
+      });
+      return;
+    }
+  }
 }
 
 export async function handleButton(
@@ -5500,6 +5749,208 @@ export async function handleButton(
     rawMember && 'roles' in rawMember && rawMember.roles && 'cache' in (rawMember.roles as unknown as Record<string, unknown>)
       ? rawMember
       : cachedMember ?? rawMember;
+
+  if (interaction.customId.startsWith('gw_')) {
+    const [action, gwId = ''] = interaction.customId.split(':');
+    const list = ensureGiveaways(gData);
+    const gw = list.find((g) => g.id === gwId);
+    if (!gw) {
+      await interaction.reply({ content: 'Data giveaway tidak ditemukan atau sudah dihapus.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const roleIdSet = new Set<string>();
+    const rawRoles = member?.roles;
+    if (rawRoles && 'cache' in rawRoles && rawRoles.cache) {
+      for (const rId of rawRoles.cache.keys()) roleIdSet.add(rId);
+    }
+
+    if (action === 'gw_proof') {
+      await interaction.reply({
+        content: gw.fairSeedHash
+          ? `🔐 **Bukti Undian Adil (Provably Fair)**\nGiveaway: **${gw.title}** (\`#${gw.id}\`)\nSHA-256 Hash: \`${gw.fairSeedHash}\`\nPeserta: **${gw.entries.length}** member (**${getTotalTickets(gw)}** tiket bobot)\nPemenang: ${gw.winners.map((w) => `<@${w.userId}> (${w.tickets} tiket)`).join(', ') || 'Tidak ada'}`
+          : 'Giveaway ini belum selesai diundi.',
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (action === 'gw_list') {
+      const sorted = gw.entries.slice().sort((a, b) => b.tickets - a.tickets).slice(0, 20);
+      const totalTix = getTotalTickets(gw);
+      const text =
+        sorted.length > 0
+          ? sorted
+              .map((e, i) => `${i + 1}. <@${e.userId}> — **${e.tickets} tiket** (${computeWinOddsPct(e.tickets, totalTix, gw.winnerCount)}%)`)
+              .join('\n')
+          : '_Belum ada peserta._';
+      await interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0xec4899)
+            .setTitle(`📜 Peserta Giveaway • ${gw.title}`)
+            .setDescription(text)
+            .setFooter({ text: `Menampilkan ${sorted.length}/${gw.entries.length} peserta · Total ${totalTix} tiket` }),
+        ],
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (action === 'gw_odds') {
+      const evalRes = evaluateGiveawayEntry({ gw, gData, userId: interaction.user.id, memberRoleIds: roleIdSet });
+      if (!evalRes.ok) {
+        await interaction.reply({ content: `⚠️ Belum memenuhi syarat:\n${evalRes.reason}`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const existing = gw.entries.find((e) => e.userId === interaction.user.id);
+      const totalTix = getTotalTickets(gw) + (existing ? evalRes.tickets - existing.tickets : evalRes.tickets);
+      const odds = computeWinOddsPct(evalRes.tickets, totalTix, gw.winnerCount);
+      await interaction.reply({
+        content: [
+          `📊 **Estimasi Peluangmu — ${gw.title}**`,
+          `Status: ${existing ? '✅ Sudah Terdaftar' : '⚪ Belum Ikut (klik **Ikut Giveaway**)'}`,
+          `Total Tiket Kamu: **${evalRes.tickets} tiket**`,
+          `Rincian Bonus:\n${evalRes.breakdown.map((b) => `• ${b}`).join('\n')}`,
+          `Perkiraan Peluang Menang: **${odds}%**`,
+        ].join('\n'),
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (action === 'gw_claim') {
+      const winner = gw.winners.find((w) => w.userId === interaction.user.id);
+      if (!winner && !isBotAdmin(member, gData)) {
+        await interaction.reply({
+          content: '⚠️ Tombol ini hanya untuk pemenang giveaway yang terpilih.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const deadlinePassed =
+        gw.claimMinutes > 0 &&
+        gw.endedAt &&
+        Date.now() > gw.endedAt + gw.claimMinutes * 60_000;
+      if (deadlinePassed && !isBotAdmin(member, gData)) {
+        await interaction.reply({
+          content: `⏱️ Batas waktu klaim (**${gw.claimMinutes} menit**) telah berakhir. Hubungi admin jika ada kendala.`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const claimRes = await openClaimTicketChannel({
+        guild,
+        gData,
+        userId: interaction.user.id,
+        userTag: interaction.user.tag,
+        kind: 'giveaway_claim',
+        title: `🎁 Klaim Hadiah Giveaway • ${gw.title}`,
+        details: [
+          `ID Giveaway: \`#${gw.id}\``,
+          `Hadiah: **${gw.title}**`,
+          winner?.promoCode ? `Kode Voucher DM: \`${winner.promoCode}\`` : '',
+          `Bukti Fair Draw: \`${gw.fairSeedHash ?? '-'}\``,
+          '',
+          'Admin akan segera memverifikasi dan menyerahkan hadiahmu di tiket ini.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        deadlineMinutes: gw.claimMinutes,
+      });
+      if (!claimRes.ok) {
+        await interaction.reply({ content: `⚠️ ${claimRes.error}`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      saveStore(store);
+      ctx.pushLog('warranty', `Tiket klaim giveaway dibuka: ${gw.title} (#${claimRes.code})`, interaction.user.tag);
+      await interaction.reply({
+        content: `✅ Tiket klaim hadiah berhasil dibuka di <#${claimRes.channelId}>!`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (action === 'gw_join') {
+      const gwSec = checkUserSecurityGate({
+        gData,
+        userId: interaction.user.id,
+        action: 'giveaway',
+        isAdmin: isBotAdmin(member, gData),
+      });
+      if (!gwSec.ok) {
+        await interaction.reply({ content: `⛔ ${gwSec.reason}`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const reg = registerGiveawayEntry({
+        gw,
+        gData,
+        userId: interaction.user.id,
+        userTag: interaction.user.tag,
+        memberRoleIds: roleIdSet,
+      });
+      if (!reg.ok) {
+        await interaction.reply({ content: `⚠️ Gagal ikut giveaway:\n${reg.reason}`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      saveStore(store);
+      if (interaction.message && 'edit' in interaction.message && typeof interaction.message.edit === 'function') {
+        await interaction.message
+          .edit({ embeds: [buildGiveawayEmbed(gw, guild.name)], components: [buildGiveawayButtons(gw)] })
+          .catch(() => undefined);
+      }
+      await interaction.reply({
+        content: [
+          reg.updated
+            ? `🔄 **Tiket giveaway kamu diperbarui!**`
+            : `🎉 **Berhasil terdaftar di giveaway ${gw.title}!**`,
+          `🎟️ Total Tiket Kamu: **${reg.entry.tickets} tiket**`,
+          `Rincian:\n${reg.entry.breakdown.map((b) => `• ${b}`).join('\n')}`,
+          `📊 Peluang Menang Saat Ini: **${reg.oddsPct}%** (total ${reg.totalTickets} tiket dari ${gw.entries.length} peserta)`,
+        ].join('\n'),
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+  }
+
+  if (interaction.customId === 'warranty:claim' || interaction.customId === 'warranty:prize') {
+    const secCheck = checkUserSecurityGate({
+      gData,
+      userId: interaction.user.id,
+      action: 'ticket',
+      isAdmin: isBotAdmin(member, gData),
+    });
+    if (!secCheck.ok) {
+      await interaction.reply({ content: `⛔ ${secCheck.reason}`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const isPrize = interaction.customId === 'warranty:prize';
+    const claimRes = await openClaimTicketChannel({
+      guild,
+      gData,
+      userId: interaction.user.id,
+      userTag: interaction.user.tag,
+      kind: isPrize ? 'giveaway_claim' : 'warranty',
+      title: isPrize ? '🎁 Klaim Hadiah Giveaway' : '🛡️ Klaim Garansi Pesanan',
+      details: isPrize
+        ? 'Silakan tulis **ID Giveaway** (contoh `#ab12cd34`) dan **username Roblox / tujuan pengiriman hadiah**.'
+        : 'Silakan kirim **kode tiket/invoice**, **screenshot kendala**, dan penjelasan singkat agar admin bisa segera membantu garansi.',
+      deadlineMinutes: gData.warrantyConfig?.defaultClaimMinutes ?? 30,
+    });
+    if (!claimRes.ok) {
+      await interaction.reply({ content: `⚠️ ${claimRes.error}`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    saveStore(store);
+    ctx.pushLog('warranty', `Tiket ${isPrize ? 'klaim hadiah' : 'garansi'} dibuka (#${claimRes.code})`, interaction.user.tag);
+    await interaction.reply({
+      content: `✅ Tiket berhasil dibuka di <#${claimRes.channelId}>!`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
 
   if (interaction.customId.startsWith('vouch_rate:')) {
     const [, invoiceId = '', ratingRaw = '5'] = interaction.customId.split(':');
@@ -5759,6 +6210,21 @@ export async function handleButton(
 
   const ticketType = parseTicketButtonType(interaction.customId);
   if (ticketType) {
+    const ticketSec = checkUserSecurityGate({
+      gData,
+      userId: interaction.user.id,
+      action: 'ticket',
+      isAdmin: isBotAdmin(member, gData),
+    });
+    if (!ticketSec.ok) {
+      await interaction
+        .reply({
+          content: `⛔ ${ticketSec.reason}`,
+          flags: MessageFlags.Ephemeral,
+        })
+        .catch(() => undefined);
+      return;
+    }
     const ticketLockKey = `${guild.id}:${interaction.user.id}:${ticketType}`;
     const lastCreatedAt = recentTicketCreatedAt.get(ticketLockKey) ?? 0;
     if (ticketCreateInFlight.has(ticketLockKey) || Date.now() - lastCreatedAt < 5_000) {
@@ -6052,6 +6518,25 @@ export async function handleButton(
           .catch(() => undefined);
       }
 
+      // Notify assigned seller / guild owner via DM about the new product purchase
+      const sellerNotifyUserId =
+        resolvedSeller.userId ||
+        (guild.ownerId && /^\d{15,25}$/.test(guild.ownerId) ? guild.ownerId : null);
+      if (sellerNotifyUserId) {
+        void notifySellerNewOrderDm({
+          client,
+          recipientUserId: sellerNotifyUserId,
+          guildId: guild.id,
+          guildName: guild.name,
+          channelId: ticketChannel.id,
+          ticketCode: code,
+          buyerId: interaction.user.id,
+          buyerTag: interaction.user.tag,
+          productLabel: invoiceLabel,
+          amount: productPrice,
+        });
+      }
+
       const sellerLogDetail = resolvedSeller.displayName ? ` · PJ: ${resolvedSeller.displayName}` : '';
       ctx.pushLog(
         'ticket',
@@ -6270,22 +6755,12 @@ export async function handleButton(
           // Ignore transcript channel send error
         }
       }
-      if (gData.ticket.dmTranscript !== false && ticketBuyerId && typeof client.users?.fetch === 'function') {
-        void client.users
-          .fetch(ticketBuyerId)
-          .then((u) =>
-            u.send({
-              content: `Transkrip tiket **#${transcriptEntry.ticketCode}** kamu di **${guild.name}**:`,
-              files: [new AttachmentBuilder(Buffer.from(formatted.content, 'utf8'), { name: formatted.fileName })],
-            })
-          )
-          .catch(() => undefined);
-      }
-
       gData.activeTickets = gData.activeTickets.filter((t) => t.code !== code && t.channelId !== interaction.channelId);
       saveStore(store);
       ctx.pushLog('ticket', `Tiket #${code} ditutup & transkrip disimpan (${formatted.messageCount} pesan)`, `Oleh ${interaction.user.tag}`);
-      const closeMessage = 'Tiket ditutup, transkrip diarsipkan, dan channel akan dihapus dalam 3 detik...';
+      const closeMessage = gData.ticket.transcriptChannelId
+        ? 'Tiket ditutup, transkrip diarsipkan ke channel arsip server, dan channel akan dihapus dalam 3 detik...'
+        : 'Tiket ditutup dan channel akan dihapus dalam 3 detik...';
       if (closeClaim === 'deferred') {
         await replyOrEditSafe(interaction, { content: closeMessage }, true);
       } else {
@@ -7646,4 +8121,40 @@ export async function runVoiceXpTick(client: Client, ctx: RuntimeContext): Promi
   }
   return awardedCount;
 }
+
+const giveawayFinalizeInFlight = new Set<string>();
+
+export async function runDueGiveawaysTick(client: Client, ctx: RuntimeContext): Promise<number> {
+  const store = ctx.getStore();
+  const now = Date.now();
+  let endedCount = 0;
+
+  for (const [guildId, gData] of Object.entries(store.guilds)) {
+    const list = gData?.giveaways;
+    if (!Array.isArray(list) || list.length === 0) continue;
+
+    for (const gw of list) {
+      if (gw.status !== 'active' || gw.endsAt > now) continue;
+      if (giveawayFinalizeInFlight.has(gw.id)) continue;
+      giveawayFinalizeInFlight.add(gw.id);
+      try {
+        const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+        const res = await finalizeGiveaway({ gw, gData, guild, reroll: false, now });
+        saveStore(store);
+        endedCount += 1;
+        ctx.pushLog(
+          'giveaway',
+          `Giveaway berakhir otomatis: ${gw.title} (#${gw.id})`,
+          `${res.winners.length} pemenang · hash ${res.fairSeedHash}`
+        );
+      } catch {
+        // Keep safe for next tick
+      } finally {
+        giveawayFinalizeInFlight.delete(gw.id);
+      }
+    }
+  }
+  return endedCount;
+}
+
 

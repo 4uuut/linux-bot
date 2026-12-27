@@ -1333,7 +1333,7 @@ test('handleGuildMemberAdd sends bolded Welcome + banner & Inviter log, and /wel
   await handleGuildMemberAdd(client as never, member2 as never, ctx);
   assert.equal(welcomeSent.length, 2);
   assert.equal(inviterSent.length, 2);
-  assert.match(String(inviterSent[1].content), /Welcome to Royal House Vallencourt/);
+  assert.match(String(inviterSent[1].content), /Welcome to Royal House Vallencourt/i);
   assert.match(String(inviterSent[1].content), /<@erik-id>/);
   assert.match(String(inviterSent[1].content), /<@inviter-1>/);
   assert.match(String(inviterSent[1].content), /Total Invite :\*\* 8/);
@@ -4760,5 +4760,402 @@ test('50) Katalog Produk Global lintas server: simpan sekali & kirim ke server m
   assert.equal(synced2.price, 18500);
   assert.equal(synced2.channelId, 'ch-honey-2');
 });
+
+test('51) Giveaway Weighted Fair-Draw: bonus tiket Level/Buyer/Invite, syarat, SHA-256, auto-voucher & reroll', async () => {
+  const {
+    computeWinOddsPct,
+    createGiveawayRecord,
+    drawProvablyFairWinners,
+    ensureGiveaways,
+    finalizeGiveaway,
+    registerGiveawayEntry,
+  } = await import('../bot/giveaway.ts');
+  const { ensureLevelingData } = await import('../bot/leveling.ts');
+  const { applyPromoCodeToInvoice } = await import('../bot/promo.ts');
+
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, '1530904606589063222');
+  const { config: lvlCfg } = ensureLevelingData(gData);
+  const roleLv20 = lvlCfg.rewards.find((r) => r.level === 20)!;
+  roleLv20.roleId = 'role-lv-20';
+
+  // Member data: u-blocked (below minLevel), u-basic (meets min), u-vip (buyer + invites + Lv20 role)
+  gData.levelProfiles = {
+    'u-blocked': {
+      userId: 'u-blocked',
+      tag: 'Newbie#1',
+      xp: 0,
+      points: 0,
+      level: 1,
+      messageCount: 0,
+      imageCount: 0,
+      reactionCount: 0,
+      voiceMinutes: 0,
+      spamStrikes: 0,
+      lastMessageXpAt: 0,
+      lastImageXpAt: 0,
+      lastReactionXpAt: 0,
+      lastVoiceXpAt: 0,
+      lastLevelUpAt: 0,
+      unlockedRoleLevels: [],
+      updatedAt: 0,
+    },
+    'u-basic': {
+      userId: 'u-basic',
+      tag: 'Basic#2',
+      xp: 600,
+      points: 100,
+      level: 5,
+      messageCount: 20,
+      imageCount: 2,
+      reactionCount: 5,
+      voiceMinutes: 10,
+      spamStrikes: 0,
+      lastMessageXpAt: 0,
+      lastImageXpAt: 0,
+      lastReactionXpAt: 0,
+      lastVoiceXpAt: 0,
+      lastLevelUpAt: 0,
+      unlockedRoleLevels: [5],
+      updatedAt: 0,
+    },
+    'u-vip': {
+      userId: 'u-vip',
+      tag: 'Sultan#3',
+      xp: 5000,
+      points: 900,
+      level: 20,
+      messageCount: 150,
+      imageCount: 20,
+      reactionCount: 40,
+      voiceMinutes: 80,
+      spamStrikes: 0,
+      lastMessageXpAt: 0,
+      lastImageXpAt: 0,
+      lastReactionXpAt: 0,
+      lastVoiceXpAt: 0,
+      lastLevelUpAt: 0,
+      unlockedRoleLevels: [5, 10, 20],
+      updatedAt: 0,
+    },
+  };
+  gData.inviteCounts = { 'u-vip': 6 };
+  gData.customerProfiles = {
+    'u-vip': {
+      userId: 'u-vip',
+      tag: 'Sultan#3',
+      paidCount: 3,
+      totalSpent: 150000,
+      points: 15,
+      lastOrderAt: 2000,
+    },
+  };
+
+  const gw = createGiveawayRecord({
+    guildId: '1530904606589063222',
+    channelId: 'ch-gw-1',
+    title: 'Voucher Robux 5K',
+    durationMinutes: 60,
+    winnerCount: 1,
+    prizeMode: 'robux_voucher',
+    voucherDiscount: 5000,
+    voucherMinOrder: 15000,
+    minLevel: 5,
+    buyerBonusTickets: 2,
+    invitesPerBonusTicket: 3,
+    levelRoleMultiplierEnabled: true,
+    hostId: 'admin-1',
+    hostTag: 'Admin#0',
+    now: 1_700_000_000_000,
+  });
+  ensureGiveaways(gData).push(gw);
+
+  // 1) Gating rejects member below minLevel
+  const blocked = registerGiveawayEntry({
+    gw,
+    gData,
+    userId: 'u-blocked',
+    userTag: 'Newbie#1',
+    memberRoleIds: new Set(),
+  });
+  assert.equal(blocked.ok, false);
+
+  // 2) Basic member gets 1 ticket
+  const basic = registerGiveawayEntry({
+    gw,
+    gData,
+    userId: 'u-basic',
+    userTag: 'Basic#2',
+    memberRoleIds: new Set(),
+  });
+  assert.equal(basic.ok, true);
+  if (basic.ok) assert.equal(basic.entry.tickets, 1);
+
+  // 3) VIP gets 1 (base) + 2 (buyer) + 2 (6 invites / 3) + 2 (Lv20 role) = 7 tickets
+  const vip = registerGiveawayEntry({
+    gw,
+    gData,
+    userId: 'u-vip',
+    userTag: 'Sultan#3',
+    memberRoleIds: new Set(['role-lv-20']),
+  });
+  assert.equal(vip.ok, true);
+  if (vip.ok) {
+    assert.equal(vip.entry.tickets, 7);
+    assert.equal(vip.totalTickets, 8);
+    assert.equal(computeWinOddsPct(7, 8, 1), 87.5);
+  }
+
+  // 4) Deterministic SHA-256 draw
+  const d1 = drawProvablyFairWinners({ gw, seedOverride: 'FIXED_SEED_ABC', now: 123456 });
+  const d2 = drawProvablyFairWinners({ gw, seedOverride: 'FIXED_SEED_ABC', now: 123456 });
+  assert.equal(d1.fairSeedHash, d2.fairSeedHash);
+  assert.equal(d1.winners[0].userId, d2.winners[0].userId);
+
+  // 5) Finalize auto-generates single-use personal GW- voucher compatible with promo engine
+  const fin = await finalizeGiveaway({ gw, gData, guild: null, reroll: false, now: 1_700_000_005_000 });
+  assert.equal(gw.status, 'ended');
+  assert.equal(fin.winners.length, 1);
+  assert.ok(fin.fairSeedHash.length === 16);
+  const firstWinner = fin.winners[0];
+  assert.ok(firstWinner.promoCode?.startsWith('GW-'));
+
+  const dummyInv = {
+    id: 'inv-gw-1',
+    ticketCode: 'gw01',
+    channelId: 'ch-t1',
+    buyerId: firstWinner.userId,
+    buyerTag: firstWinner.tag,
+    product: '100 Robux',
+    amount: 20000,
+    note: '',
+    status: 'unpaid' as const,
+    invoiceMessageId: '',
+    reviewMessageId: '',
+    submittedById: firstWinner.userId,
+    proofUrl: '',
+    createdAt: 1_700_000_006_000,
+    updatedAt: 1_700_000_006_000,
+    createdById: firstWinner.userId,
+    createdByTag: firstWinner.tag,
+  };
+  const promoCheck = applyPromoCodeToInvoice(gData, firstWinner.promoCode!, dummyInv, 1_700_000_006_000);
+  assert.equal(promoCheck.ok, true);
+  if (promoCheck.ok) {
+    assert.equal(promoCheck.discountAmount, 5000);
+    assert.equal(promoCheck.finalAmount, 15000);
+  }
+
+  // 6) Reroll excludes previous winner
+  const reroll = await finalizeGiveaway({ gw, gData, guild: null, reroll: true, now: 1_700_000_010_000 });
+  assert.equal(reroll.winners.length, 1);
+  assert.notEqual(reroll.winners[0].userId, firstWinner.userId);
+
+  // 7) Slash command /giveaway registered
+  const cmds = buildViennaSlashCommands().map((c) => c.toJSON());
+  assert.ok(cmds.some((c) => c.name === 'giveaway'), '/giveaway harus terdaftar');
+});
+
+test('52) Inviter gaya baru, Anti-Alt & Blacklist, Flash Sale otomatis, Analitik, Garansi & Backup/Restore', async () => {
+  const {
+    DEFAULT_INVITER_TEMPLATE,
+    buildWarrantyPanelPayload,
+    checkUserSecurityGate,
+    computeGuildAnalytics,
+    createFlashSaleRecord,
+    createStoreBackup,
+    deleteStoreBackup,
+    ensureSecurityConfig,
+    getDiscordAccountAgeDays,
+    listStoreBackups,
+    readStoreBackup,
+    runFlashSalesTick,
+  } = await import('../bot/ops.ts');
+
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, '1530904606589063222');
+
+  // 1) New Inviter Tracker template matches requested style & aliases
+  const rendered = renderInviterText(
+    DEFAULT_INVITER_TEMPLATE,
+    { id: '111222333', guild: { name: 'Linux Store' } },
+    '444555666',
+    3
+  );
+  assert.match(rendered, /> 💎 \*\*WELCOME TO LINUX STORE\*\* 💎/);
+  assert.match(rendered, /Tempat Top-Up Robux Cepat, Legal & Terpercaya/);
+  assert.match(rendered, /▸ \*\*Member :\*\* <@111222333>/);
+  assert.match(rendered, /▸ \*\*Diundang oleh :\*\* <@444555666>/);
+  assert.match(rendered, /▸ \*\*Total Invite :\*\* 3/);
+
+  const aliasRendered = renderInviterText('{user} by {inviter} ({invites})', { id: '1' }, '2', 5);
+  assert.equal(aliasRendered, '<@1> by <@2> (5)');
+
+  // 2) Blacklist & Anti-Alt Account age gate
+  const sec = ensureSecurityConfig(gData);
+  sec.minAccountAgeDays = 30;
+  sec.blacklistedUsers.push({
+    userId: '999999999999999999',
+    reason: 'Scam',
+    addedBy: 'admin',
+    addedAt: Date.now(),
+  });
+  const blCheck = checkUserSecurityGate({
+    gData,
+    userId: '999999999999999999',
+    action: 'ticket',
+  });
+  assert.equal(blCheck.ok, false);
+  if (!blCheck.ok) assert.equal(blCheck.kind, 'blacklist');
+
+  // Admin bypasses blacklist
+  assert.equal(
+    checkUserSecurityGate({ gData, userId: '999999999999999999', action: 'ticket', isAdmin: true }).ok,
+    true
+  );
+
+  // Fresh snowflake (created 2 days before now) blocked by anti-alt
+  const now = 1_750_000_000_000;
+  const freshSnowflake = String((BigInt(now - 2 * 86_400_000) - 1420070400000n) << 22n);
+  const oldSnowflake = String((BigInt(now - 100 * 86_400_000) - 1420070400000n) << 22n);
+  assert.equal(getDiscordAccountAgeDays(freshSnowflake, now), 2);
+  const altCheck = checkUserSecurityGate({ gData, userId: freshSnowflake, action: 'giveaway', now });
+  assert.equal(altCheck.ok, false);
+  if (!altCheck.ok) assert.equal(altCheck.kind, 'alt');
+  assert.equal(checkUserSecurityGate({ gData, userId: oldSnowflake, action: 'giveaway', now }).ok, true);
+
+  // 3) Flash Sale starts (price drops) & ends (price reverts cleanly)
+  gData.products.push({
+    id: 'p-fs-1',
+    code: 'RBX-FS',
+    name: '200 Robux',
+    price: 40000,
+    description: 'Test',
+    imageUrl: '',
+    channelId: 'ch-1',
+    footer: 'Linux Store',
+    messageId: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const fsRes = createFlashSaleRecord({
+    gData,
+    productCode: 'RBX-FS',
+    salePrice: 30000,
+    channelId: 'ch-1',
+    announce: false,
+    startsAt: now,
+    endsAt: now + 60 * 60_000,
+    now,
+  });
+  assert.equal(fsRes.ok, true);
+  await runFlashSalesTick({ store, now: now + 1000 });
+  assert.equal(gData.products[0].price, 30000);
+  await runFlashSalesTick({ store, now: now + 61 * 60_000 });
+  assert.equal(gData.products[0].price, 40000);
+  assert.equal(gData.flashSales![0].status, 'ended');
+
+  // 4) Warranty panel payload builds both Claim buttons
+  const warPayload = buildWarrantyPanelPayload(gData.warrantyConfig!, 'Linux Store');
+  assert.equal(warPayload.components[0].components.length, 2);
+
+  // 5) Analytics computes conversion rate, revenue, avg order & WIB peak hour
+  gData.invoices.push(
+    {
+      id: 'an-1',
+      ticketCode: 'a1',
+      channelId: 'c1',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'u1',
+      submittedById: 'u1',
+      product: '100 Robux',
+      amount: 20000,
+      proofUrl: null,
+      status: 'paid',
+      appliedPromoCode: 'TEST',
+      discountAmount: 2000,
+      createdAt: Date.UTC(2026, 0, 1, 13, 0, 0), // 20:00 WIB
+      updatedAt: Date.UTC(2026, 0, 1, 13, 5, 0),
+    },
+    {
+      id: 'an-2',
+      ticketCode: 'a2',
+      channelId: 'c2',
+      invoiceMessageId: '',
+      reviewMessageId: null,
+      buyerId: 'u2',
+      submittedById: 'u2',
+      product: '100 Robux',
+      amount: 20000,
+      proofUrl: null,
+      status: 'unpaid',
+      createdAt: Date.UTC(2026, 0, 1, 13, 10, 0), // 20:00 WIB
+      updatedAt: Date.UTC(2026, 0, 1, 13, 10, 0),
+    }
+  );
+  const an = computeGuildAnalytics('1530904606589063222', gData);
+  assert.equal(an.conversionRatePct, 50);
+  assert.equal(an.totalRevenue, 20000);
+  assert.equal(an.peakHour, 20);
+
+  // 6) Backup create, list, read, path-traversal guard, and delete
+  const bk = createStoreBackup(store, 'unit', now);
+  assert.ok(listStoreBackups().some((b) => b.name === bk.name));
+  const readOk = readStoreBackup(bk.name);
+  assert.equal(readOk.ok, true);
+  assert.equal(readStoreBackup('../guilds.json').ok, false);
+  assert.equal(deleteStoreBackup(bk.name), true);
+});
+
+test('53) Hapus DM transkrip tiket & kirim DM notifikasi pembelian baru ke penjual/admin', async () => {
+  const { notifySellerNewOrderDm } = await import('../bot/handlers.ts');
+  const dmSent: Array<{ to: string; payload: Record<string, unknown> }> = [];
+  const fakeClient = {
+    users: {
+      fetch: async (id: string) => ({
+        id,
+        send: async (payload: Record<string, unknown>) => {
+          dmSent.push({ to: id, payload });
+        },
+      }),
+    },
+  };
+
+  // 1) New purchase notification sends DM with product, price, buyer, ticket code & clickable link
+  const ok = await notifySellerNewOrderDm({
+    client: fakeClient as never,
+    recipientUserId: '1263113455108624485',
+    guildId: '1530904606589063222',
+    guildName: 'Linux Store',
+    channelId: '1586047784182751283',
+    ticketCode: 'abc12',
+    buyerId: '999888777666555444',
+    buyerTag: 'Pembeli#1',
+    productLabel: '200 Robux [RBXI-002]',
+    amount: 40000,
+  });
+  assert.equal(ok, true);
+  assert.equal(dmSent.length, 1);
+  assert.equal(dmSent[0].to, '1263113455108624485');
+  assert.match(String(dmSent[0].payload.content), /200 Robux \[RBXI-002\]/);
+  assert.match(
+    String(dmSent[0].payload.content),
+    /https:\/\/discord\.com\/channels\/1530904606589063222\/1586047784182751283/
+  );
+
+  // 2) Store defaults permanently keep dmTranscript disabled
+  const freshStore = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(freshStore, '1530904606589063222');
+  assert.equal(gData.ticket.dmTranscript, false);
+
+  // Even if legacy data had dmTranscript: true, ensureGuildData normalizes it to false
+  freshStore.guilds['1530904606589063222'].ticket.dmTranscript = true;
+  const merged = ensureGuildData(freshStore, '1530904606589063222');
+  assert.equal(merged.ticket.dmTranscript, false);
+});
+
+
+
 
 

@@ -22,6 +22,12 @@ export type LogCategory =
   | 'mod'
   | 'music'
   | 'level'
+  | 'giveaway'
+  | 'security'
+  | 'backup'
+  | 'flashsale'
+  | 'reminder'
+  | 'warranty'
   | 'system'
   | 'error';
 
@@ -172,6 +178,8 @@ export interface ActiveTicket {
   parentId?: string | null;
   inExpectedCategory?: boolean;
   createdAt: number;
+  lastActivityAt?: number;
+  lastReminderAt?: number;
 }
 
 export interface QrisInvoice {
@@ -196,6 +204,7 @@ export interface QrisInvoice {
   status: 'unpaid' | 'pending' | 'paid' | 'denied';
   createdAt: number;
   updatedAt: number;
+  lastReminderAt?: number;
 }
 
 export interface ManualProduct {
@@ -297,6 +306,154 @@ export interface GuildViennaData {
   levelingConfig?: LevelingConfig;
   levelProfiles?: Record<string, LevelProfile>;
   levelLogs?: LevelLogEntry[];
+  giveaways?: GiveawayRecord[];
+  securityConfig?: SecurityConfig;
+  reminderConfig?: ReminderConfig;
+  warrantyConfig?: WarrantyConfig;
+  flashSales?: FlashSaleItem[];
+}
+
+export interface BlacklistEntry {
+  userId: string;
+  reason: string;
+  addedBy: string;
+  addedAt: number;
+}
+
+export interface SecurityConfig {
+  blacklistEnabled: boolean;
+  blacklistedUsers: BlacklistEntry[];
+  minAccountAgeDays: number;
+  blockTicketCreate: boolean;
+  blockPromoClaim: boolean;
+  blockGiveawayJoin: boolean;
+}
+
+export interface ReminderConfig {
+  enabled: boolean;
+  remindAfterMinutes: number;
+  unpaidRemindAfterMinutes: number;
+  autoCloseAfterMinutes: number;
+  remindMessage: string;
+}
+
+export interface WarrantyConfig {
+  enabled: boolean;
+  channelId: string;
+  categoryId: string;
+  panelTitle: string;
+  panelDescription: string;
+  panelMessageId: string;
+  defaultClaimMinutes: number;
+}
+
+export interface BackupConfig {
+  enabled: boolean;
+  intervalHours: number;
+  maxKeep: number;
+  lastBackupAt: number | null;
+}
+
+export interface BackupFileInfo {
+  name: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface FlashSaleItem {
+  id: string;
+  productCode: string;
+  productName: string;
+  originalPrice: number;
+  salePrice: number;
+  channelId: string;
+  announce: boolean;
+  startsAt: number;
+  endsAt: number;
+  status: 'scheduled' | 'active' | 'ended' | 'cancelled';
+  startedAnnouncedAt?: number | null;
+  endedAt?: number | null;
+  createdAt: number;
+}
+
+export interface AnalyticsSummary {
+  guildId: string;
+  totalInvoices: number;
+  paidInvoices: number;
+  pendingInvoices: number;
+  unpaidInvoices: number;
+  deniedInvoices: number;
+  conversionRatePct: number;
+  totalRevenue: number;
+  avgOrderValue: number;
+  peakHoursWib: Array<{ hour: number; orders: number; revenue: number }>;
+  peakHour: number;
+  topProducts: Array<{ product: string; count: number; revenue: number }>;
+  promoPerformance: Array<{
+    code: string;
+    usedCount: number;
+    maxUses: number;
+    totalDiscountGiven: number;
+    revenueFromPromo: number;
+    active: boolean;
+  }>;
+  topInviters: Array<{ userId: string; invites: number }>;
+}
+
+export type GiveawayPrizeMode = 'custom' | 'robux_voucher' | 'role';
+
+export interface GiveawayEntry {
+  userId: string;
+  tag: string;
+  tickets: number;
+  breakdown: string[];
+  enteredAt: number;
+}
+
+export interface GiveawayBonusRole {
+  roleId: string;
+  roleName: string;
+  bonusTickets: number;
+}
+
+export interface GiveawayRecord {
+  id: string;
+  guildId: string;
+  channelId: string;
+  messageId: string | null;
+  title: string;
+  description: string;
+  bannerUrl: string;
+  winnerCount: number;
+  prizeMode: GiveawayPrizeMode;
+  voucherDiscount?: number;
+  voucherMinOrder?: number;
+  prizeRoleId?: string;
+  requiredRoleId?: string;
+  minLevel: number;
+  minInvites: number;
+  minPaidOrders: number;
+  buyerBonusTickets: number;
+  invitesPerBonusTicket: number;
+  levelRoleMultiplierEnabled: boolean;
+  bonusRoles: GiveawayBonusRole[];
+  claimMinutes: number;
+  hostId: string;
+  hostTag: string;
+  entries: GiveawayEntry[];
+  winners: Array<{
+    userId: string;
+    tag: string;
+    tickets: number;
+    promoCode?: string;
+    roleGranted?: boolean;
+    drawnAt: number;
+  }>;
+  fairSeedHash: string | null;
+  status: 'active' | 'ended' | 'cancelled';
+  createdAt: number;
+  endsAt: number;
+  endedAt: number | null;
 }
 
 export interface LevelRoleReward {
