@@ -481,6 +481,12 @@ export function VercelBridgeTab({ bridgeStatus, onRefresh }: VercelBridgeTabProp
                   Isi dengan nilai secret yang sama persis dari tombol <strong className="text-slate-200">Buat / Putar Secret</strong> di samping agar koneksi dua arah terautentikasi aman.
                 </p>
               </div>
+
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                <p className="text-[11px] leading-relaxed text-amber-200">
+                  <strong>Catatan penting:</strong> Setelah mengisi kedua Environment Variable di Vercel, klik <strong>Redeploy</strong> agar perubahan aktif. Pastikan <code className="font-mono text-amber-100">AISTUDIO_URL</code> memakai URL backend publik (hasil Publish / hosting server tanpa halaman login/cookie-check), bukan URL preview privat <code className="font-mono text-amber-100">ais-dev</code> / <code className="font-mono text-amber-100">ais-pre</code>.
+                </p>
+              </div>
             </div>
           </div>
         </section>

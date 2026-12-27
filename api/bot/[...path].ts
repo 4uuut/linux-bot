@@ -78,8 +78,24 @@ export default async function handler(req: VercelReq, res: ServerResponse): Prom
       method,
       headers: forwardHeaders,
       body: body ? new Uint8Array(body) : undefined,
+      redirect: 'manual',
       signal: AbortSignal.timeout(12000),
     });
+
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      const location = upstreamRes.headers.get('location') ?? '';
+      const isCookieCheck = location.includes('__cookie_check');
+      res.statusCode = 502;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(
+        JSON.stringify({
+          error: isCookieCheck
+            ? 'AISTUDIO_URL mengarah ke preview privat AI Studio (halaman cookie-check/login). Gunakan URL publik hasil Publish atau hosting backend (Cloud Run / Railway / Render / VPS), lalu Redeploy Vercel.'
+            : `AISTUDIO_URL mengalihkan permintaan (HTTP ${upstreamRes.status}) ke ${location || 'lokasi lain'}. Pastikan URL menunjuk langsung ke server backend bot publik.`,
+        })
+      );
+      return;
+    }
 
     res.statusCode = upstreamRes.status;
     const contentType = upstreamRes.headers.get('content-type');

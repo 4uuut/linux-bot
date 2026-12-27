@@ -191,8 +191,21 @@ export default function App() {
   const fetchStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/bot/status');
+      const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok) {
-        throw new Error('Server gagal merespons status bot.');
+        let serverError = '';
+        if (contentType.includes('application/json')) {
+          const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+          if (errBody?.error) serverError = errBody.error;
+        }
+        throw new Error(
+          serverError || `Server gagal merespons status bot (HTTP ${res.status}).`
+        );
+      }
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Endpoint /api/bot/status mengembalikan HTML bukan JSON. Periksa konfigurasi AISTUDIO_URL di Vercel atau pastikan backend dapat diakses publik tanpa login.'
+        );
       }
       const payload = (await res.json()) as DashboardPayload;
       setData(payload);
