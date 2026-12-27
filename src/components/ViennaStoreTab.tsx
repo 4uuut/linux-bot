@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { ImagePlus, PackagePlus, Pencil, Plus, RefreshCw, RotateCcw, Save, Send, ShieldCheck, Ticket, Trash2, Wand2, X } from 'lucide-react';
+import { Globe, ImagePlus, PackagePlus, Pencil, Plus, RefreshCw, RotateCcw, Save, Send, ShieldCheck, Ticket, Trash2, Wand2, X } from 'lucide-react';
 import type { BotStatusSnapshot, GuildViennaData, ManualProduct } from '../types';
+import { SharedCatalogSection } from './SharedCatalogSection';
 
 interface ViennaStoreTabProps {
   status: BotStatusSnapshot;
@@ -18,6 +19,7 @@ function formatCompactRupiah(amount: number): string {
 }
 
 export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabProps) {
+  const [sharedRefreshSignal, setSharedRefreshSignal] = useState(0);
   const [form, setForm] = useState({
     adminRoleId: '',
     orderChannelId: '',
@@ -926,6 +928,7 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
         setProductFeedback({ type: 'ok', text: `Produk "${data.product.name}" [${data.product.code}] berhasil disimpan ke katalog ${serverLabel}.` });
       }
       resetProductForm();
+      setSharedRefreshSignal((n) => n + 1);
       await onRefresh();
     } catch {
       setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -982,6 +985,30 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
       if (editingProductId === product.id) resetProductForm();
       setProductFeedback({ type: 'ok', text: `Produk "${product.name}" dihapus dari katalog ${primaryGuild?.name ?? 'server terpilih'}.` });
       await onRefresh();
+    } catch {
+      setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
+    } finally {
+      setProductBusy(false);
+    }
+  }
+
+  async function saveProductToGlobal(product: ManualProduct) {
+    const fromGuildId = primaryGuild?.id || selectedGuildId;
+    setProductFeedback(null);
+    setProductBusy(true);
+    try {
+      const res = await fetch('/api/bot/shared-products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromGuildId, productId: product.id }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setProductFeedback({ type: 'err', text: data.error ?? 'Gagal menyimpan ke Katalog Global.' });
+        return;
+      }
+      setSharedRefreshSignal((n) => n + 1);
+      setProductFeedback({ type: 'ok', text: `Produk "${product.name}" [${product.code}] tersimpan di Katalog Global — siap dikirim ke server mana saja!` });
     } catch {
       setProductFeedback({ type: 'err', text: 'Gagal menghubungi server.' });
     } finally {
@@ -2024,6 +2051,16 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
                           </button>
                           <button
                             type="button"
+                            disabled={productBusy}
+                            onClick={() => void saveProductToGlobal(prod)}
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-40"
+                            title="Simpan ke Katalog Global lintas server"
+                          >
+                            <Globe className="h-3.5 w-3.5" />
+                            Global
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => startEditProduct(prod)}
                             className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
                           >
@@ -2049,6 +2086,13 @@ export function ViennaStoreTab({ status, guildData, onRefresh }: ViennaStoreTabP
           </div>
         )}
       </section>
+
+      <SharedCatalogSection
+        status={status}
+        activeGuildId={primaryGuild?.id || selectedGuildId}
+        onRefresh={onRefresh}
+        refreshSignal={sharedRefreshSignal}
+      />
 
       <section className="rounded-xl border border-slate-800 bg-slate-900/60">
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">

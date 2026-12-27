@@ -32,7 +32,8 @@ export function buildViennaSlashCommands() {
       )
       .addStringOption((opt) =>
         opt.setName('opsi2').setDescription('Pilihan kedua').setRequired(true)
-      ),
+      )
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
     new SlashCommandBuilder()
       .setName('say')
       .setDescription('Kirim pesan atas nama bot (khusus moderator)')
@@ -44,6 +45,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('set')
       .setDescription('Konfigurasi panel dan channel utama Guard Sistem Linux Store')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
       .addSubcommand((sub) =>
         sub
           .setName('welcome')
@@ -108,6 +110,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('panel')
       .setDescription('Kirim ulang panel tersimpan')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
       .addSubcommand((sub) =>
         sub.setName('verif').setDescription('Kirim ulang panel verifikasi dari pengaturan tersimpan')
       )
@@ -118,6 +121,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('reset')
       .setDescription('Reset status member')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
       .addSubcommand((sub) =>
         sub
           .setName('verif')
@@ -130,6 +134,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('inviter')
       .setDescription('Atur channel dan template pesan inviter')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
       .addChannelOption((opt) =>
         opt
           .setName('channel')
@@ -180,6 +185,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('announcement')
       .setDescription('Buat pengumuman dengan pratinjau kartu')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
       .addChannelOption((opt) =>
         opt
           .setName('channel')
@@ -240,6 +246,7 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('hapus')
       .setDescription('Hapus pesan di channel ini')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
       .addSubcommand((sub) =>
         sub
           .setName('chat')
@@ -333,22 +340,26 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('warn')
       .setDescription('Berikan peringatan ke member')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
       .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan peringatan').setRequired(true)),
 
     new SlashCommandBuilder()
       .setName('warnings')
       .setDescription('Lihat daftar peringatan milik member')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true)),
 
     new SlashCommandBuilder()
       .setName('clear-warnings')
       .setDescription('Bersihkan daftar peringatan aktif milik member')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true)),
 
     new SlashCommandBuilder()
       .setName('timeout')
       .setDescription('Timeout member dalam durasi menit')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
       .addIntegerOption((opt) =>
         opt
@@ -363,35 +374,41 @@ export function buildViennaSlashCommands() {
     new SlashCommandBuilder()
       .setName('untimeout')
       .setDescription('Cabut timeout member')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
       .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('kick')
       .setDescription('Keluarkan member dari server')
+      .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
       .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan kick').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('ban')
       .setDescription('Ban member dari server')
+      .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Target member').setRequired(true))
       .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan ban').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('unban')
       .setDescription('Cabut ban berdasarkan User ID')
+      .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
       .addStringOption((opt) => opt.setName('user_id').setDescription('Discord User ID').setRequired(true))
       .addStringOption((opt) => opt.setName('alasan').setDescription('Alasan unban').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('modlogs')
       .setDescription('Lihat kasus moderasi terbaru di server')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addUserOption((opt) => opt.setName('anggota').setDescription('Filter member tertentu').setRequired(false)),
 
     new SlashCommandBuilder()
       .setName('case')
       .setDescription('Lihat detail satu nomor kasus moderasi')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
       .addIntegerOption((opt) => opt.setName('nomor').setDescription('Nomor kasus').setMinValue(1).setRequired(true)),
 
     // Voice & Music Player commands
@@ -491,7 +508,8 @@ export function buildViennaSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('247')
-      .setDescription('Aktifkan/matikan mode musik 24 jam nonstop (bot tetap di voice walau pengundang keluar)')
+      .setDescription('Aktifkan/matikan mode musik 24 jam nonstop (Admin / Manage Server)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
       .addStringOption((opt) =>
         opt
           .setName('mode')
@@ -505,7 +523,8 @@ export function buildViennaSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('rekap')
-      .setDescription('Lihat rekap omset, produk terlaris, dan penjualan per penjual/PJ'),
+      .setDescription('Lihat rekap omset, produk terlaris, dan penjualan per penjual/PJ')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
     new SlashCommandBuilder()
       .setName('toko')
@@ -594,6 +613,76 @@ export function buildViennaSlashCommands() {
       )
       .addSubcommand((sub) =>
         sub.setName('top').setDescription('Lihat leaderboard pelanggan setia')
+      ),
+
+    new SlashCommandBuilder()
+      .setName('level')
+      .setDescription('Sistem Level, XP, Poin & Tukar Hadiah Diskon Robux / Role')
+      .addSubcommand((sub) =>
+        sub
+          .setName('cek')
+          .setDescription('Cek level, XP, progres, dan saldo poin kamu atau member lain')
+          .addUserOption((opt) =>
+            opt.setName('user').setDescription('Member yang ingin dicek (opsional)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub.setName('top').setDescription('Lihat leaderboard XP & Level server')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('info').setDescription('Lihat cara mendapatkan XP, daftar role level, dan katalog tukar poin')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('tukar').setDescription('Tukar poin Level menjadi diskon Robux (voucher) atau role')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('setup-roles').setDescription('Buat otomatis 5 role reward Level di server ini (khusus Admin)')
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('panel')
+          .setDescription('Kirim panel info Cara Dapat XP & Daftar Role Level ke channel (khusus Admin)')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel tujuan panel')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('log-channel')
+          .setDescription('Atur channel tujuan Level Log (khusus Admin)')
+          .addChannelOption((opt) =>
+            opt
+              .setName('channel')
+              .setDescription('Channel Level Log')
+              .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+              .setRequired(true)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('add-xp')
+          .setDescription('Tambah atau kurangi XP/poin member (khusus Admin)')
+          .addUserOption((opt) => opt.setName('user').setDescription('Member target').setRequired(true))
+          .addIntegerOption((opt) => opt.setName('xp').setDescription('Jumlah XP (+/-)').setRequired(true))
+          .addIntegerOption((opt) =>
+            opt.setName('poin').setDescription('Jumlah poin (+/-), kosongkan = ikut XP').setRequired(false)
+          )
+          .addStringOption((opt) => opt.setName('alasan').setDescription('Catatan log').setRequired(false))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('reset')
+          .setDescription('Reset XP & poin member atau seluruh data level server (khusus Admin)')
+          .addUserOption((opt) =>
+            opt.setName('user').setDescription('Member yang di-reset (kosongkan jika reset semua)').setRequired(false)
+          )
+          .addBooleanOption((opt) =>
+            opt.setName('semua').setDescription('Centang true untuk reset semua member di server ini').setRequired(false)
+          )
       ),
   ];
 }

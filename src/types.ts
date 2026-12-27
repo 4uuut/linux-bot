@@ -21,6 +21,7 @@ export type LogCategory =
   | 'verify'
   | 'mod'
   | 'music'
+  | 'level'
   | 'system'
   | 'error';
 
@@ -214,6 +215,23 @@ export interface ManualProduct {
   updatedAt: number;
 }
 
+export interface SharedProduct {
+  id: string;
+  code: string;
+  name: string;
+  price: number;
+  description: string;
+  imageUrl: string;
+  footer: string;
+  sellerName?: string;
+  sellerUserId?: string;
+  sellerQrisUrl?: string;
+  originGuildId?: string;
+  originGuildName?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AutoModConfig {
   antiSpam: boolean;
   antiLink: boolean;
@@ -276,6 +294,98 @@ export interface GuildViennaData {
   promoConfig?: PromoRetentionConfig;
   promoCodes?: PromoCode[];
   customerProfiles?: Record<string, CustomerProfile>;
+  levelingConfig?: LevelingConfig;
+  levelProfiles?: Record<string, LevelProfile>;
+  levelLogs?: LevelLogEntry[];
+}
+
+export interface LevelRoleReward {
+  level: number;
+  roleName: string;
+  description: string;
+  color: string;
+  roleId: string;
+  hoist: boolean;
+}
+
+export type LevelShopRewardType = 'robux_discount' | 'role';
+
+export interface LevelShopReward {
+  id: string;
+  name: string;
+  description: string;
+  costPoints: number;
+  type: LevelShopRewardType;
+  discountAmount?: number;
+  minOrder?: number;
+  roleId?: string;
+  roleLevel?: number;
+  enabled: boolean;
+}
+
+export interface LevelProfile {
+  userId: string;
+  tag: string;
+  xp: number;
+  points: number;
+  level: number;
+  messageCount: number;
+  imageCount: number;
+  reactionCount: number;
+  voiceMinutes: number;
+  spamStrikes: number;
+  lastMessageXpAt: number;
+  lastImageXpAt: number;
+  lastReactionXpAt: number;
+  lastVoiceXpAt: number;
+  lastLevelUpAt: number;
+  unlockedRoleLevels: number[];
+  updatedAt: number;
+}
+
+export type LevelLogKind =
+  | 'chat'
+  | 'image'
+  | 'reaction'
+  | 'voice'
+  | 'level_up'
+  | 'role_grant'
+  | 'redeem'
+  | 'spam_block'
+  | 'admin';
+
+export interface LevelLogEntry {
+  id: string;
+  timestamp: number;
+  userId: string;
+  userTag: string;
+  kind: LevelLogKind;
+  xpDelta: number;
+  pointsDelta: number;
+  levelAfter: number;
+  detail: string;
+}
+
+export interface LevelingConfig {
+  enabled: boolean;
+  logChannelId: string;
+  announceInChannel: boolean;
+  chatXp: number;
+  imageXp: number;
+  reactionXp: number;
+  voiceXpPerMin: number;
+  pointsPerXp: number;
+  chatCooldownSec: number;
+  imageCooldownSec: number;
+  reactionCooldownSec: number;
+  minMessageLength: number;
+  maxBurstMessagesPer10s: number;
+  voiceRequireUnmuted: boolean;
+  voiceRequireMultiple: boolean;
+  excludedChannelIds: string[];
+  rewards: LevelRoleReward[];
+  shopRewards: LevelShopReward[];
+  updatedAt: number;
 }
 
 export type PromoDiscountType = 'percent' | 'fixed';
@@ -292,6 +402,7 @@ export interface PromoCode {
   active: boolean;
   createdAt: number;
   createdBy?: string;
+  announcedMessages?: Array<{ channelId: string; messageId: string }>;
 }
 
 export interface CustomerProfile {
@@ -502,4 +613,5 @@ export interface DashboardPayload {
   guildData: GuildViennaData | null;
   structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeStatus?: VercelBridgeStatus;
+  sharedProducts?: SharedProduct[];
 }

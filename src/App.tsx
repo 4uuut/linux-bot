@@ -8,12 +8,13 @@ import { RespondersTab } from './components/RespondersTab';
 import { AnnounceTab } from './components/AnnounceTab';
 import { StoreSuiteTab } from './components/StoreSuiteTab';
 import { PromoRetentionTab } from './components/PromoRetentionTab';
+import { LevelingTab } from './components/LevelingTab';
 import { SettingsTab } from './components/SettingsTab';
 import { VercelBridgeTab } from './components/VercelBridgeTab';
 import { MusicTab } from './components/MusicTab';
 import type { DashboardPayload } from './types';
 
-type TabKey = 'overview' | 'music' | 'store' | 'reports' | 'promo' | 'moderation' | 'commands' | 'announce' | 'vercel' | 'settings';
+type TabKey = 'overview' | 'music' | 'store' | 'reports' | 'promo' | 'leveling' | 'moderation' | 'commands' | 'announce' | 'vercel' | 'settings';
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: 'Ringkasan' },
@@ -21,6 +22,7 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string }> = [
   { key: 'store', label: 'Toko & Tiket' },
   { key: 'reports', label: 'Toko & Laporan' },
   { key: 'promo', label: 'Promo & Retensi' },
+  { key: 'leveling', label: 'Level & XP' },
   { key: 'moderation', label: 'Moderasi' },
   { key: 'commands', label: 'Perintah' },
   { key: 'announce', label: 'Pengumuman' },
@@ -220,6 +222,9 @@ export default function App() {
             )}
             {activeTab === 'promo' && (
               <PromoRetentionTab status={data.status} onRefresh={fetchStatus} />
+            )}
+            {activeTab === 'leveling' && (
+              <LevelingTab status={data.status} onRefresh={fetchStatus} />
             )}
             {activeTab === 'moderation' && (
               <ModerationTab

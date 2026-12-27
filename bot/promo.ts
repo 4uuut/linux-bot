@@ -255,21 +255,45 @@ export function renderFollowUpMessage(
     .replace(/\{bonus_promo\}/gi, bonusPromo);
 }
 
-export function buildPromoCardEmbed(promo: PromoCode, guildName: string): EmbedBuilder {
+export function buildPromoCardEmbed(promo: PromoCode, guildName: string, now = Date.now()): EmbedBuilder {
   const discountLabel =
     promo.discountType === 'percent'
       ? `Diskon **${promo.discountValue}%**`
       : `Potongan **${formatRupiah(promo.discountValue)}**`;
-  const quotaLabel = promo.maxUses > 0 ? `${promo.usedCount}/${promo.maxUses} terpakai` : 'Tanpa batas';
+  const isExpired = promo.expiresAt !== null && promo.expiresAt <= now;
+  const isSoldOut = promo.maxUses > 0 && promo.usedCount >= promo.maxUses;
+  const isInactive = !promo.active;
+  const remaining = promo.maxUses > 0 ? Math.max(0, promo.maxUses - promo.usedCount) : null;
+  const quotaLabel =
+    promo.maxUses > 0
+      ? isSoldOut
+        ? `${promo.usedCount}/${promo.maxUses} terpakai (**HABIS**)`
+        : `${promo.usedCount}/${promo.maxUses} terpakai (sisa **${remaining}**)`
+      : `${promo.usedCount} terpakai (tanpa batas)`;
   const expLabel = promo.expiresAt
-    ? `<t:${Math.floor(promo.expiresAt / 1000)}:R>`
+    ? isExpired
+      ? 'Sudah berakhir'
+      : `<t:${Math.floor(promo.expiresAt / 1000)}:R>`
     : 'Berlaku terus';
 
+  const statusTag = isSoldOut
+    ? ' • HABIS'
+    : isExpired
+      ? ' • KEDALUWARSA'
+      : isInactive
+        ? ' • NONAKTIF'
+        : '';
+  const color = isSoldOut || isExpired || isInactive ? 0x64748b : 0xec4899;
+  const usageNote =
+    isSoldOut || isExpired || isInactive
+      ? '_Kode promo ini sedang tidak dapat digunakan._'
+      : `Gunakan perintah \`/promo pakai ${promo.code}\` di dalam tiket pembelian sebelum pembayaran di-ACC!`;
+
   return new EmbedBuilder()
-    .setColor(0xec4899)
-    .setTitle(`🎉 PROMO SPESIAL • Kode: ${promo.code}`)
+    .setColor(color)
+    .setTitle(`🎉 PROMO SPESIAL • Kode: ${promo.code}${statusTag}`)
     .setDescription(
-      `${promo.description ? `${promo.description}\n\n` : ''}${discountLabel}\nGunakan perintah \`/promo pakai ${promo.code}\` di dalam tiket pembelian sebelum pembayaran di-ACC!`
+      `${promo.description ? `${promo.description}\n\n` : ''}${discountLabel}\n${usageNote}`
     )
     .addFields(
       { name: 'Minimal Belanja', value: promo.minOrder > 0 ? formatRupiah(promo.minOrder) : 'Tanpa minimal', inline: true },
@@ -278,6 +302,99 @@ export function buildPromoCardEmbed(promo: PromoCode, guildName: string): EmbedB
     )
     .setFooter({ text: `${guildName} • Promo & Retensi Pembeli` })
     .setTimestamp();
+}
+
+export function recordPromoAnnouncement(
+  promo: PromoCode,
+  channelId: string,
+  messageId: string
+): void {
+  if (!channelId || !messageId) return;
+  const list = Array.isArray(promo.announcedMessages) ? promo.announcedMessages : [];
+  const filtered = list.filter(
+    (entry) => !(entry.channelId === channelId && entry.messageId === messageId)
+  );
+  filtered.unshift({ channelId, messageId });
+  promo.announcedMessages = filtered.slice(0, 5);
+}
+
+interface PromoEditableMessage {
+  id: string;
+  author?: { id?: string };
+  embeds?: Array<{ title?: string | null }>;
+  edit?: (payload: Record<string, unknown>) => Promise<unknown>;
+}
+
+interface PromoSyncChannelLike {
+  isTextBased?: () => boolean;
+  messages?: {
+    fetch?: (arg: string | { limit: number }) => Promise<unknown>;
+  };
+}
+
+export async function syncPromoAnnouncementMessages(params: {
+  guild: {
+    name: string;
+    channels?: { fetch?: (id: string) => Promise<unknown> };
+  };
+  gData: GuildViennaData;
+  promo: PromoCode;
+  botUserId?: string;
+}): Promise<{ updated: number; discovered: boolean }> {
+  const { guild, gData, promo, botUserId } = params;
+  if (!guild.channels?.fetch) return { updated: 0, discovered: false };
+
+  const embed = buildPromoCardEmbed(promo, guild.name);
+  const targets = Array.isArray(promo.announcedMessages) ? [...promo.announcedMessages] : [];
+  let updated = 0;
+  let discovered = false;
+  const validTargets: Array<{ channelId: string; messageId: string }> = [];
+
+  for (const target of targets) {
+    try {
+      const ch = (await guild.channels.fetch(target.channelId)) as PromoSyncChannelLike | null;
+      if (!ch || (ch.isTextBased && !ch.isTextBased()) || !ch.messages?.fetch) continue;
+      const msg = (await ch.messages.fetch(target.messageId)) as PromoEditableMessage | null;
+      if (!msg || typeof msg.edit !== 'function') continue;
+      await msg.edit({ embeds: [embed], allowedMentions: { parse: [] } });
+      validTargets.push(target);
+      updated += 1;
+    } catch {
+      // Message or channel deleted/unreachable; drop stale reference
+    }
+  }
+
+  // Fallback discovery: if no tracked message updated (e.g. promo announced before live-sync existed),
+  // scan the latest 25 messages of the configured promoChannelId for this promo code card.
+  if (updated === 0 && gData.promoConfig?.promoChannelId) {
+    const chId = gData.promoConfig.promoChannelId;
+    try {
+      const ch = (await guild.channels.fetch(chId)) as PromoSyncChannelLike | null;
+      if (ch && (!ch.isTextBased || ch.isTextBased()) && ch.messages?.fetch) {
+        const fetched = (await ch.messages.fetch({ limit: 25 })) as { values?: () => IterableIterator<PromoEditableMessage> };
+        const msgs = typeof fetched?.values === 'function' ? Array.from(fetched.values()) : [];
+        const needle = `Kode: ${promo.code}`;
+        for (const msg of msgs) {
+          if (botUserId && msg.author?.id && msg.author.id !== botUserId) continue;
+          const title = msg.embeds?.[0]?.title ?? '';
+          if (title.includes(needle) && typeof msg.edit === 'function') {
+            await msg.edit({ embeds: [embed], allowedMentions: { parse: [] } });
+            validTargets.unshift({ channelId: chId, messageId: msg.id });
+            updated += 1;
+            discovered = true;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Non-blocking
+    }
+  }
+
+  if (validTargets.length > 0 || (promo.announcedMessages && promo.announcedMessages.length > 0)) {
+    promo.announcedMessages = validTargets.slice(0, 5);
+  }
+  return { updated, discovered };
 }
 
 export function buildLoyaltyTopEmbed(

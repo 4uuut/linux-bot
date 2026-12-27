@@ -15,6 +15,7 @@ import {
   EmbedBuilder,
   Events,
   GatewayIntentBits,
+  Partials,
   PermissionFlagsBits,
   REST,
   Routes,
@@ -39,7 +40,9 @@ import {
   ensurePromoConfig,
   isValidPromoCodeFormat,
   normalizePromoCode,
+  recordPromoAnnouncement,
   resolveCustomerTier,
+  syncPromoAnnouncementMessages,
 } from './bot/promo.ts';
 import { normalizeDomainList } from './bot/automod.ts';
 import {
@@ -54,15 +57,24 @@ import {
   handleGuildMemberRemove,
   handleInteractionCreate,
   handleMessageCreate,
+  handleMessageReactionAdd,
   handleMessageUpdate,
   parseTicketChannelName,
   publishManualProductCard,
   refreshSavedPanelsOnStartup,
   resolveSellerMember,
+  runVoiceXpTick,
   sanitizeSellerName,
   syncActiveTicketsWithDiscord,
   syncGuildInviteCache,
 } from './bot/handlers.ts';
+import {
+  adjustMemberXpOrPoints,
+  assignEligibleLevelRoles,
+  buildLevelInfoEmbed,
+  ensureLevelRewardRoles,
+  ensureLevelingData,
+} from './bot/leveling.ts';
 import {
   controlMusic,
   destroyAllMusicSessions,
@@ -80,11 +92,13 @@ import { ensureMusicSourceApplicationEmojis } from './bot/musicIcons.ts';
 import {
   DEFAULT_APPLICATION_ID,
   DEFAULT_GUILD_ID,
+  applySharedProductToGuild,
   ensureGuildData,
   getImageCacheDir,
   getUploadedAssetsDir,
   loadStore,
   saveStore,
+  upsertSharedProductFromManual,
 } from './bot/store.ts';
 import type { PersistedStore } from './bot/store.ts';
 import { applyDeclarativeUpdate, buildExportBundle } from './bot/importer.ts';
@@ -350,19 +364,24 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
     ? [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildMessageReactions,
         GatewayIntentBits.GuildInvites,
         GatewayIntentBits.GuildVoiceStates,
       ]
     : [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildMessageReactions,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildMembers,
         GatewayIntentBits.GuildInvites,
         GatewayIntentBits.GuildVoiceStates,
       ];
 
-  const nextClient = new Client({ intents });
+  const nextClient = new Client({
+    intents,
+    partials: [Partials.Message, Partials.Reaction, Partials.User],
+  });
   client = nextClient;
 
   nextClient.once(Events.ClientReady, async (readyClient) => {
@@ -469,6 +488,11 @@ async function startDiscordBotInternal(useBasicIntentsOnly: boolean): Promise<vo
   nextClient.on(Events.VoiceStateUpdate, (oldState, newState) => {
     if (client !== nextClient) return;
     handleVoiceStateUpdate(nextClient.user?.id, oldState, newState);
+  });
+
+  nextClient.on(Events.MessageReactionAdd, (reaction, user) => {
+    if (client !== nextClient) return;
+    void handleMessageReactionAdd(nextClient, reaction, user as { id: string; tag?: string; username?: string; bot?: boolean }, runtimeCtx);
   });
 
   nextClient.on(Events.GuildCreate, (guild) => {
@@ -942,6 +966,7 @@ app.get('/api/bot/status', (req: Request, res: Response) => {
     guildData,
     structureSnapshots: store.structureSnapshots ?? {},
     bridgeStatus: sanitizeBridgeStatus(store, resolveRequestOrigin(req)),
+    sharedProducts: store.sharedProducts ?? [],
   });
 });
 
@@ -1671,6 +1696,8 @@ app.post('/api/bot/products', async (req: Request, res: Response) => {
   };
 
   gData.products.unshift(product);
+  const originGuildName = client?.guilds.cache.get(guildId)?.name ?? store.structureSnapshots?.[guildId]?.guildName;
+  upsertSharedProductFromManual(store, product, guildId, originGuildName);
   saveStore(store);
   pushLog(
     'system',
@@ -1847,6 +1874,8 @@ app.put('/api/bot/products/:id', async (req: Request, res: Response) => {
       ? body.footer.trim().slice(0, 120)
       : existing.footer;
   existing.updatedAt = Date.now();
+  const originGuildName = client?.guilds.cache.get(guildId)?.name ?? store.structureSnapshots?.[guildId]?.guildName;
+  upsertSharedProductFromManual(store, existing, guildId, originGuildName);
   saveStore(store);
   triggerAutoPushIfEnabled();
 
@@ -1918,6 +1947,139 @@ app.delete('/api/bot/products/:id', (req: Request, res: Response) => {
   pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus`, `Server ${guildId}`);
   triggerAutoPushIfEnabled();
   res.json({ guildId, guildData: gData, products: gData.products });
+});
+
+// ======================== GLOBAL / SHARED PRODUCT CATALOG ========================
+
+app.get('/api/bot/shared-products', (_req: Request, res: Response) => {
+  res.json({ sharedProducts: store.sharedProducts ?? [] });
+});
+
+app.post('/api/bot/shared-products', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const fromGuildId = typeof body.fromGuildId === 'string' ? body.fromGuildId.trim() : '';
+  const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+
+  if (fromGuildId && productId) {
+    if (!isValidSnowflakeId(fromGuildId)) {
+      res.status(400).json({ error: 'Guild ID asal tidak valid.' });
+      return;
+    }
+    const gData = ensureGuildData(store, fromGuildId);
+    const prod = gData.products.find((p) => p.id === productId);
+    if (!prod) {
+      res.status(404).json({ error: 'Produk asal tidak ditemukan di server tersebut.' });
+      return;
+    }
+    const guildName = client?.guilds.cache.get(fromGuildId)?.name ?? store.structureSnapshots?.[fromGuildId]?.guildName;
+    const saved = upsertSharedProductFromManual(store, prod, fromGuildId, guildName);
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog('system', `Produk "${saved.name}" [${saved.code}] disimpan ke Katalog Global`, guildName ?? fromGuildId);
+    res.json({ ok: true, sharedProduct: saved, sharedProducts: store.sharedProducts ?? [] });
+    return;
+  }
+
+  res.status(400).json({ error: 'Kirim fromGuildId dan productId untuk menyimpan ke Katalog Global.' });
+});
+
+app.post('/api/bot/shared-products/sync-from-guild', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const requestedGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : 'all';
+  const guildIds =
+    requestedGuildId === 'all'
+      ? Object.keys(store.guilds)
+      : isValidSnowflakeId(requestedGuildId)
+        ? [requestedGuildId]
+        : [];
+  if (guildIds.length === 0) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  let syncedCount = 0;
+  for (const gid of guildIds) {
+    const gData = store.guilds[gid];
+    if (!gData || !Array.isArray(gData.products)) continue;
+    const gName = client?.guilds.cache.get(gid)?.name ?? store.structureSnapshots?.[gid]?.guildName;
+    for (const prod of gData.products) {
+      upsertSharedProductFromManual(store, prod, gid, gName);
+      syncedCount += 1;
+    }
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Sinkron Katalog Global: ${syncedCount} produk`, requestedGuildId === 'all' ? 'Semua server' : requestedGuildId);
+  res.json({ ok: true, syncedCount, sharedProducts: store.sharedProducts ?? [] });
+});
+
+app.post('/api/bot/shared-products/:id/publish', async (req: Request, res: Response) => {
+  const shared = (store.sharedProducts ?? []).find((s) => s.id === req.params.id);
+  if (!shared) {
+    res.status(404).json({ error: 'Produk tidak ditemukan di Katalog Global.' });
+    return;
+  }
+  if (!client?.isReady()) {
+    res.status(400).json({ error: 'Bot belum online untuk mengirim produk ke Discord.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const targetGuildId = typeof body.targetGuildId === 'string' ? body.targetGuildId.trim() : '';
+  const targetChannelId = typeof body.targetChannelId === 'string' ? body.targetChannelId.trim() : '';
+  if (!isValidSnowflakeId(targetGuildId) || !isValidSnowflakeId(targetChannelId)) {
+    res.status(400).json({ error: 'Pilih server dan channel tujuan yang valid.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(targetGuildId) ?? (await client.guilds.fetch(targetGuildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tujuan tidak ditemukan.' });
+    return;
+  }
+  try {
+    const targetGuildData = ensureGuildData(store, targetGuildId);
+    const syncedLocal = applySharedProductToGuild(store, targetGuildData, shared, targetChannelId);
+    const result = await publishManualProductCard({
+      client,
+      guild,
+      store,
+      gData: targetGuildData,
+      product: syncedLocal,
+      channelId: targetChannelId,
+      ctx: runtimeCtx,
+    });
+    triggerAutoPushIfEnabled();
+    pushLog(
+      'system',
+      `Produk Global "${shared.name}" [${shared.code}] dikirim ke ${guild.name}`,
+      `Channel ${targetChannelId}`
+    );
+    res.json({
+      ok: true,
+      targetGuildId,
+      targetGuildName: guild.name,
+      product: syncedLocal,
+      ...result,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Gagal mengirim produk global ke server tujuan.',
+    });
+  }
+});
+
+app.delete('/api/bot/shared-products/:id', (req: Request, res: Response) => {
+  if (!Array.isArray(store.sharedProducts)) {
+    store.sharedProducts = [];
+  }
+  const idx = store.sharedProducts.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Produk tidak ditemukan di Katalog Global.' });
+    return;
+  }
+  const [removed] = store.sharedProducts.splice(idx, 1);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Produk "${removed.name}" [${removed.code}] dihapus dari Katalog Global`, 'Global');
+  res.json({ ok: true, sharedProducts: store.sharedProducts });
 });
 
 app.put('/api/bot/automod', (req: Request, res: Response) => {
@@ -2973,6 +3135,19 @@ app.patch('/api/bot/promo/codes/:code', (req: Request, res: Response) => {
   }
   saveStore(store);
   triggerAutoPushIfEnabled();
+  const patchGuild = client?.isReady() ? client.guilds.cache.get(guildId) : undefined;
+  if (patchGuild) {
+    void syncPromoAnnouncementMessages({
+      guild: patchGuild,
+      gData,
+      promo,
+      botUserId: client?.user?.id,
+    })
+      .then((r) => {
+        if (r.discovered) saveStore(store);
+      })
+      .catch(() => undefined);
+  }
   res.json({ ok: true, promo });
 });
 
@@ -3037,9 +3212,14 @@ app.post('/api/bot/promo/codes/:code/announce', async (req: Request, res: Respon
       return;
     }
     const embed = buildPromoCardEmbed(promo, guild.name);
-    await ch.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    const sent = await ch.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    if (sent?.id) {
+      recordPromoAnnouncement(promo, targetChannelId, sent.id);
+      saveStore(store);
+      triggerAutoPushIfEnabled();
+    }
     pushLog('system', `Kartu promo ${promo.code} dikirim ke #${'name' in ch ? ch.name : targetChannelId}`, guild.name);
-    res.json({ ok: true });
+    res.json({ ok: true, messageId: sent?.id ?? null });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Gagal mengirim pengumuman promo ke Discord.',
@@ -3064,6 +3244,277 @@ app.delete('/api/bot/promo/customer/:userId', (req: Request, res: Response) => {
   triggerAutoPushIfEnabled();
   pushLog('system', `Profil pelanggan ${userId} dihapus dari dashboard`, guildId);
   res.json({ ok: true, deletedUserId: userId });
+});
+
+// ======================== LEVEL & XP LOG API ========================
+
+app.get('/api/bot/leveling', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const { config, profiles, logs } = ensureLevelingData(gData);
+  const leaderboard = Object.values(profiles).sort((a, b) => b.xp - a.xp || b.points - a.points);
+  res.json({
+    guildId,
+    config,
+    leaderboard,
+    logs: logs.slice(0, 120),
+    stats: {
+      totalMembers: leaderboard.length,
+      totalXp: leaderboard.reduce((sum, p) => sum + p.xp, 0),
+      totalPoints: leaderboard.reduce((sum, p) => sum + p.points, 0),
+      highestLevel: leaderboard[0]?.level ?? 0,
+      rolesLinked: config.rewards.filter((r) => Boolean(r.roleId)).length,
+      totalRoles: config.rewards.length,
+    },
+  });
+});
+
+app.put('/api/bot/leveling/settings', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const { config } = ensureLevelingData(gData);
+
+  if (typeof body.enabled === 'boolean') config.enabled = body.enabled;
+  if (typeof body.announceInChannel === 'boolean') config.announceInChannel = body.announceInChannel;
+  if (typeof body.voiceRequireUnmuted === 'boolean') config.voiceRequireUnmuted = body.voiceRequireUnmuted;
+  if (typeof body.voiceRequireMultiple === 'boolean') config.voiceRequireMultiple = body.voiceRequireMultiple;
+
+  if (body.logChannelId !== undefined) {
+    const val = isSnowflakeOrEmpty(body.logChannelId);
+    if (val === null) {
+      res.status(400).json({ error: 'Channel ID Level Log tidak valid.' });
+      return;
+    }
+    config.logChannelId = val;
+  }
+  if (body.chatXp !== undefined) config.chatXp = Math.max(0, Math.min(500, Math.floor(Number(body.chatXp) || 0)));
+  if (body.imageXp !== undefined) config.imageXp = Math.max(0, Math.min(500, Math.floor(Number(body.imageXp) || 0)));
+  if (body.reactionXp !== undefined) config.reactionXp = Math.max(0, Math.min(500, Math.floor(Number(body.reactionXp) || 0)));
+  if (body.voiceXpPerMin !== undefined) config.voiceXpPerMin = Math.max(0, Math.min(200, Math.floor(Number(body.voiceXpPerMin) || 0)));
+  if (body.pointsPerXp !== undefined) {
+    const raw = Number(body.pointsPerXp);
+    config.pointsPerXp = Number.isFinite(raw) ? Math.max(0, Math.min(10, raw)) : 1;
+  }
+  if (body.chatCooldownSec !== undefined) config.chatCooldownSec = Math.max(5, Math.min(600, Math.floor(Number(body.chatCooldownSec) || 45)));
+  if (body.imageCooldownSec !== undefined) config.imageCooldownSec = Math.max(5, Math.min(600, Math.floor(Number(body.imageCooldownSec) || 45)));
+  if (body.reactionCooldownSec !== undefined) config.reactionCooldownSec = Math.max(5, Math.min(600, Math.floor(Number(body.reactionCooldownSec) || 30)));
+  if (body.minMessageLength !== undefined) config.minMessageLength = Math.max(1, Math.min(50, Math.floor(Number(body.minMessageLength) || 4)));
+  if (body.maxBurstMessagesPer10s !== undefined) config.maxBurstMessagesPer10s = Math.max(2, Math.min(20, Math.floor(Number(body.maxBurstMessagesPer10s) || 5)));
+
+  if (Array.isArray(body.excludedChannelIds)) {
+    config.excludedChannelIds = body.excludedChannelIds
+      .map((id) => String(id).trim())
+      .filter((id) => /^\d{5,25}$/.test(id))
+      .slice(0, 50);
+  }
+  if (Array.isArray(body.rewards)) {
+    const cleaned = body.rewards
+      .map((r) => {
+        const rec = r as Record<string, unknown>;
+        const level = Math.max(1, Math.min(250, Math.floor(Number(rec.level) || 1)));
+        const roleName = String(rec.roleName ?? '').trim().slice(0, 64);
+        const description = String(rec.description ?? '').trim().slice(0, 200);
+        const color = /^#[0-9a-fA-F]{6}$/.test(String(rec.color ?? '')) ? String(rec.color) : '#38BDF8';
+        const roleId = /^\d{5,25}$/.test(String(rec.roleId ?? '').trim()) ? String(rec.roleId).trim() : '';
+        return { level, roleName, description, color, roleId, hoist: Boolean(rec.hoist) };
+      })
+      .filter((r) => r.roleName.length > 0)
+      .sort((a, b) => a.level - b.level)
+      .slice(0, 15);
+    if (cleaned.length > 0) config.rewards = cleaned;
+  }
+  config.updatedAt = Date.now();
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('level', 'Pengaturan Level & XP diperbarui', guildId);
+  res.json({ ok: true, config });
+});
+
+app.post('/api/bot/leveling/setup-roles', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot belum online untuk membuat role di Discord.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId).catch(() => null));
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const result = await ensureLevelRewardRoles(guild, gData);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('level', `Role reward Level disinkronkan (${guild.name})`, `${result.created.length} dibuat · ${result.reused.length} ditautkan`);
+  res.json({ ok: true, ...result, rewards: ensureLevelingData(gData).config.rewards });
+});
+
+app.post('/api/bot/leveling/panel', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  const channelId = String(body.channelId ?? '').trim();
+  if (!guildId || !/^\d{5,25}$/.test(channelId)) {
+    res.status(400).json({ error: 'Guild ID dan Channel ID harus valid.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot belum online.' });
+    return;
+  }
+  try {
+    const guild = client.guilds.cache.get(guildId) ?? (await client.guilds.fetch(guildId));
+    const ch = await guild.channels.fetch(channelId);
+    if (!ch || !ch.isTextBased() || !('send' in ch)) {
+      res.status(400).json({ error: 'Channel tidak mendukung pengiriman pesan teks.' });
+      return;
+    }
+    const gData = ensureGuildData(store, guildId);
+    const sent = await ch.send({ embeds: [buildLevelInfoEmbed(gData, guild.name)] });
+    pushLog('level', `Panel info Level dikirim ke #${'name' in ch ? ch.name : channelId}`, guild.name);
+    res.json({ ok: true, messageId: sent && 'id' in sent ? String(sent.id) : null });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengirim panel Level.' });
+  }
+});
+
+app.post('/api/bot/leveling/shop', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const name = String(body.name ?? '').trim().slice(0, 80);
+  const description = String(body.description ?? '').trim().slice(0, 200);
+  const costPoints = Math.max(1, Math.floor(Number(body.costPoints) || 100));
+  const type = body.type === 'role' ? 'role' : 'robux_discount';
+  if (!name) {
+    res.status(400).json({ error: 'Nama hadiah wajib diisi.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const { config } = ensureLevelingData(gData);
+  const id = String(body.id ?? '').trim() || `rew-${crypto.randomUUID().slice(0, 8)}`;
+  const item = {
+    id,
+    name,
+    description: description || (type === 'robux_discount' ? 'Voucher diskon pribadi untuk pembelian Robux.' : 'Role eksklusif server.'),
+    costPoints,
+    type: type as 'robux_discount' | 'role',
+    discountAmount: type === 'robux_discount' ? Math.max(100, Math.floor(Number(body.discountAmount) || 2000)) : undefined,
+    minOrder: type === 'robux_discount' ? Math.max(0, Math.floor(Number(body.minOrder) || 0)) : undefined,
+    roleId: type === 'role' && /^\d{5,25}$/.test(String(body.roleId ?? '')) ? String(body.roleId) : undefined,
+    roleLevel: type === 'role' && Number(body.roleLevel) > 0 ? Math.floor(Number(body.roleLevel)) : undefined,
+    enabled: body.enabled !== false,
+  };
+  const existingIdx = config.shopRewards.findIndex((s) => s.id === id);
+  if (existingIdx >= 0) {
+    config.shopRewards[existingIdx] = item;
+  } else {
+    config.shopRewards.push(item);
+  }
+  config.updatedAt = Date.now();
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, shopRewards: config.shopRewards });
+});
+
+app.delete('/api/bot/leveling/shop/:id', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const id = String(req.params.id ?? '').trim();
+  if (!guildId || !id) {
+    res.status(400).json({ error: 'Guild ID dan ID hadiah wajib valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const { config } = ensureLevelingData(gData);
+  const next = config.shopRewards.filter((s) => s.id !== id);
+  if (next.length === config.shopRewards.length) {
+    res.status(404).json({ error: 'Hadiah tidak ditemukan.' });
+    return;
+  }
+  config.shopRewards = next;
+  config.updatedAt = Date.now();
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  res.json({ ok: true, shopRewards: config.shopRewards });
+});
+
+app.post('/api/bot/leveling/adjust', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  const userId = String(body.userId ?? '').trim();
+  if (!guildId || !/^\d{5,25}$/.test(userId)) {
+    res.status(400).json({ error: 'Guild ID dan User ID tidak valid.' });
+    return;
+  }
+  const xpDelta = Math.floor(Number(body.xpDelta) || 0);
+  const pointsDelta = body.pointsDelta !== undefined ? Math.floor(Number(body.pointsDelta) || 0) : xpDelta;
+  const userTag = String(body.userTag ?? userId).trim().slice(0, 64);
+  const reason = String(body.reason ?? 'Penyesuaian dari Dashboard').trim().slice(0, 160);
+  const gData = ensureGuildData(store, guildId);
+  const result = adjustMemberXpOrPoints({ gData, userId, userTag, xpDelta, pointsDelta, reason });
+  saveStore(store);
+  if (result.leveledUp && client && botState === 'online') {
+    const guild = client.guilds.cache.get(guildId);
+    const member = guild ? await guild.members.fetch(userId).catch(() => null) : null;
+    if (member) {
+      await assignEligibleLevelRoles(member, gData, result.newLevel);
+      saveStore(store);
+    }
+  }
+  triggerAutoPushIfEnabled();
+  pushLog('level', `XP/Poin disesuaikan: ${userTag}`, `${xpDelta >= 0 ? '+' : ''}${xpDelta} XP · ${pointsDelta >= 0 ? '+' : ''}${pointsDelta} poin`);
+  res.json({ ok: true, profile: result.profile });
+});
+
+app.delete('/api/bot/leveling/member/:userId', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  const userId = String(req.params.userId ?? '').trim();
+  if (!guildId || !/^\d{5,25}$/.test(userId)) {
+    res.status(400).json({ error: 'Guild ID dan User ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  if (!gData.levelProfiles || !gData.levelProfiles[userId]) {
+    res.status(404).json({ error: 'Profil level member tidak ditemukan.' });
+    return;
+  }
+  delete gData.levelProfiles[userId];
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('level', `Profil level member ${userId} di-reset`, guildId);
+  res.json({ ok: true, deletedUserId: userId });
+});
+
+app.post('/api/bot/leveling/reset', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak valid.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  gData.levelProfiles = {};
+  gData.levelLogs = [];
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('level', 'Seluruh data Level & XP server di-reset', guildId);
+  res.json({ ok: true });
 });
 
 app.put('/api/bot/promo/settings', (req: Request, res: Response) => {
@@ -3838,6 +4289,18 @@ app.post('/api/bot/music/control', async (req: Request, res: Response) => {
 });
 
 let selfPingTimer: ReturnType<typeof setInterval> | null = null;
+let voiceXpTimer: ReturnType<typeof setInterval> | null = null;
+
+function startVoiceXpLoop(): void {
+  if (voiceXpTimer) clearInterval(voiceXpTimer);
+  voiceXpTimer = setInterval(() => {
+    if (!client || botState !== 'online') return;
+    void runVoiceXpTick(client, runtimeCtx).catch(() => undefined);
+  }, 60 * 1000);
+  if (typeof (voiceXpTimer as { unref?: () => void }).unref === 'function') {
+    (voiceXpTimer as { unref: () => void }).unref();
+  }
+}
 
 function startSelfKeepAliveLoop(): void {
   if (selfPingTimer) clearInterval(selfPingTimer);
@@ -3875,11 +4338,13 @@ async function bootstrap(): Promise<void> {
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     pushLog('system', `Keep-alive server aktif di port ${PORT}`, 'Siap menerima health check 24/7');
     startSelfKeepAliveLoop();
+    startVoiceXpLoop();
     void startDiscordBot(false);
   });
 
   const shutdown = async () => {
     if (selfPingTimer) clearInterval(selfPingTimer);
+    if (voiceXpTimer) clearInterval(voiceXpTimer);
     await destroyDiscordClient();
     httpServer.close(() => process.exit(0));
   };

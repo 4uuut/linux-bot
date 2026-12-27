@@ -6,6 +6,8 @@ import type {
   CustomCommand,
   GuildStructureSnapshot,
   GuildViennaData,
+  ManualProduct,
+  SharedProduct,
   VercelBridgeConfig,
 } from '../src/types.ts';
 import {
@@ -13,6 +15,7 @@ import {
   createDefaultStoreStatus,
 } from './storeSuite.ts';
 import { createDefaultPromoConfig } from './promo.ts';
+import { createDefaultLevelingConfig } from './leveling.ts';
 
 export const DEFAULT_GUILD_ID =
   (process.env.DISCORD_GUILD_ID ?? '').trim() || '1512484368466182174';
@@ -41,6 +44,7 @@ export interface PersistedStore {
   commands: CustomCommand[];
   autoResponders: AutoResponderRule[];
   guilds: Record<string, GuildViennaData>;
+  sharedProducts?: SharedProduct[];
   structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeConfig?: VercelBridgeConfig;
 }
@@ -118,6 +122,9 @@ export function createDefaultGuildData(guildId: string): GuildViennaData {
     promoConfig: createDefaultPromoConfig(),
     promoCodes: [],
     customerProfiles: {},
+    levelingConfig: createDefaultLevelingConfig(),
+    levelProfiles: {},
+    levelLogs: [],
     warnings: {},
     modCases: [],
     autoMod: {
@@ -194,6 +201,7 @@ export const DEFAULT_STORE: PersistedStore = {
     },
   ],
   guilds: {},
+  sharedProducts: [],
   structureSnapshots: {},
   bridgeConfig: {
     enabled: false,
@@ -241,6 +249,7 @@ export function loadStore(): PersistedStore {
         ? parsed.autoResponders
         : structuredClone(DEFAULT_STORE.autoResponders),
       guilds: parsed.guilds && typeof parsed.guilds === 'object' ? parsed.guilds : {},
+      sharedProducts: Array.isArray(parsed.sharedProducts) ? parsed.sharedProducts : [],
       structureSnapshots:
         parsed.structureSnapshots &&
         typeof parsed.structureSnapshots === 'object' &&
@@ -354,7 +363,104 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     },
     promoCodes: Array.isArray(existing.promoCodes) ? existing.promoCodes : [],
     customerProfiles: existing.customerProfiles ?? {},
+    levelingConfig: {
+      ...createDefaultLevelingConfig(),
+      ...(existing.levelingConfig ?? {}),
+      rewards:
+        Array.isArray(existing.levelingConfig?.rewards) && existing.levelingConfig.rewards.length > 0
+          ? existing.levelingConfig.rewards
+          : createDefaultLevelingConfig().rewards,
+      shopRewards:
+        Array.isArray(existing.levelingConfig?.shopRewards) && existing.levelingConfig.shopRewards.length > 0
+          ? existing.levelingConfig.shopRewards
+          : createDefaultLevelingConfig().shopRewards,
+    },
+    levelProfiles: existing.levelProfiles ?? {},
+    levelLogs: Array.isArray(existing.levelLogs) ? existing.levelLogs : [],
   };
   store.guilds[guildId] = merged;
   return merged;
+}
+
+export function upsertSharedProductFromManual(
+  store: PersistedStore,
+  product: ManualProduct,
+  originGuildId?: string,
+  originGuildName?: string
+): SharedProduct {
+  if (!Array.isArray(store.sharedProducts)) {
+    store.sharedProducts = [];
+  }
+  const now = Date.now();
+  const normalizedCode = product.code.trim().toUpperCase();
+  const existingIdx = store.sharedProducts.findIndex(
+    (s) => s.code.trim().toUpperCase() === normalizedCode
+  );
+  const next: SharedProduct = {
+    id: existingIdx >= 0 ? store.sharedProducts[existingIdx].id : `shp-${product.id}`,
+    code: normalizedCode,
+    name: product.name,
+    price: product.price,
+    description: product.description,
+    imageUrl: product.imageUrl,
+    footer: product.footer,
+    sellerName: product.sellerName,
+    sellerUserId: product.sellerUserId,
+    sellerQrisUrl: product.sellerQrisUrl,
+    originGuildId: originGuildId ?? (existingIdx >= 0 ? store.sharedProducts[existingIdx].originGuildId : undefined),
+    originGuildName:
+      originGuildName ?? (existingIdx >= 0 ? store.sharedProducts[existingIdx].originGuildName : undefined),
+    createdAt: existingIdx >= 0 ? store.sharedProducts[existingIdx].createdAt : now,
+    updatedAt: now,
+  };
+  if (existingIdx >= 0) {
+    store.sharedProducts[existingIdx] = next;
+  } else {
+    store.sharedProducts.unshift(next);
+  }
+  return next;
+}
+
+export function applySharedProductToGuild(
+  store: PersistedStore,
+  gData: GuildViennaData,
+  shared: SharedProduct,
+  targetChannelId: string
+): ManualProduct {
+  const now = Date.now();
+  const normalizedCode = shared.code.trim().toUpperCase();
+  const existing = gData.products.find((p) => p.code.trim().toUpperCase() === normalizedCode);
+  if (existing) {
+    existing.name = shared.name;
+    existing.price = shared.price;
+    existing.description = shared.description;
+    existing.imageUrl = shared.imageUrl;
+    existing.footer = shared.footer;
+    existing.sellerName = shared.sellerName;
+    existing.sellerUserId = shared.sellerUserId;
+    existing.sellerQrisUrl = shared.sellerQrisUrl;
+    existing.channelId = targetChannelId || existing.channelId;
+    existing.updatedAt = now;
+    saveStore(store);
+    return existing;
+  }
+  const created: ManualProduct = {
+    id: `prd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    code: normalizedCode,
+    name: shared.name,
+    price: shared.price,
+    description: shared.description,
+    imageUrl: shared.imageUrl,
+    channelId: targetChannelId,
+    footer: shared.footer,
+    sellerName: shared.sellerName,
+    sellerUserId: shared.sellerUserId,
+    sellerQrisUrl: shared.sellerQrisUrl,
+    messageId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  gData.products.unshift(created);
+  saveStore(store);
+  return created;
 }

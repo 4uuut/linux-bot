@@ -22,8 +22,12 @@ import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildVerifyContainer,
+  cleanupDuplicateBotReplies,
+  cleanupDuplicateInviterLogs,
   cleanupDuplicateOrphanTicketChannel,
   cleanupDuplicateQrisMessages,
+  cleanupDuplicateVouchPrompts,
+  sendVouchPromptIfNeeded,
   getEffectiveSellerRef,
   handleButton,
   handleGuildMemberAdd,
@@ -4163,6 +4167,598 @@ test('46. Promo & Retensi Pembeli: validasi diskon, anti dobel-promo, poin loyal
   assert.match(promoEmbed.title ?? '', /HEMAT20/);
   const topEmbed = buildLoyaltyTopEmbed(gData.customerProfiles, cfg, 'Linux Store').toJSON();
   assert.match(topEmbed.description ?? '', /buyer-a/);
+});
+
+test('47. Anti duplikat Bukti Pembayaran (pilih kartu promo), izin slash command per role, dan live-edit kuota voucher', async () => {
+  const { cleanupDuplicateProofMessages } = await import('../bot/handlers.ts');
+  const {
+    buildPromoCardEmbed,
+    ensurePromoConfig,
+    recordPromoAnnouncement,
+    syncPromoAnnouncementMessages,
+  } = await import('../bot/promo.ts');
+  const { buildViennaSlashCommands } = await import('../bot/commands.ts');
+  const { createDefaultGuildData } = await import('../bot/store.ts');
+
+  // 1) Duplicate Bukti Pembayaran sweep keeps the discounted Kode Promo card and deletes stale Rp 20.000 card
+  const deleted: string[] = [];
+  const resSweep = await cleanupDuplicateProofMessages({
+    botUserId: 'bot-1',
+    ticketCode: 'm4o1z',
+    triggerMessageId: 'msg-buyer-1',
+    referenceTimestamp: 1000,
+    channel: {
+      messages: {
+        fetch: async () =>
+          new Map([
+            [
+              '200',
+              {
+                id: '200',
+                author: { id: 'bot-1' },
+                createdTimestamp: 1200,
+                reference: { messageId: 'msg-buyer-1' },
+                embeds: [{ title: 'Bukti Pembayaran • #m4o1z', fields: [{ name: 'Nominal', value: 'Rp 20.000' }] }],
+                delete: async () => {
+                  deleted.push('200');
+                },
+              },
+            ],
+            [
+              '201',
+              {
+                id: '201',
+                author: { id: 'bot-1' },
+                createdTimestamp: 1250,
+                reference: { messageId: 'msg-buyer-1' },
+                embeds: [
+                  {
+                    title: 'Bukti Pembayaran • #m4o1z',
+                    fields: [
+                      { name: 'Nominal', value: 'Rp 18.000' },
+                      { name: 'Kode Promo', value: '`GRANDOPENING` (-Rp 2.000)' },
+                    ],
+                  },
+                ],
+                delete: async () => {
+                  deleted.push('201');
+                },
+              },
+            ],
+          ]),
+      },
+    },
+  });
+  assert.equal(resSweep.keptId, '201');
+  assert.deepEqual(deleted, ['200']);
+
+  // 2) Live-edit promo announcement quota (tracked + fallback discovery)
+  const gData = createDefaultGuildData('guild-live-promo');
+  const cfg = ensurePromoConfig(gData);
+  cfg.promoChannelId = 'ch-promo';
+  const promo: import('../src/types.ts').PromoCode = {
+    code: 'GRANDOPENING',
+    discountType: 'fixed',
+    discountValue: 2000,
+    minOrder: 20000,
+    maxUses: 10,
+    usedCount: 2,
+    expiresAt: Date.now() + 86_400_000,
+    active: true,
+    createdAt: Date.now(),
+  };
+  const embedWithQuota = buildPromoCardEmbed(promo, 'Linux Store').toJSON();
+  const quotaField = embedWithQuota.fields?.find((f) => f.name === 'Kuota');
+  assert.match(quotaField?.value ?? '', /2\/10 terpakai \(sisa \*\*8\*\*\)/);
+
+  let editedPayload: Record<string, unknown> | null = null;
+  const fakeGuild = {
+    name: 'Linux Store',
+    channels: {
+      fetch: async () => ({
+        isTextBased: () => true,
+        messages: {
+          fetch: async (arg: string | { limit: number }) => {
+            if (typeof arg === 'string') {
+              return {
+                id: arg,
+                author: { id: 'bot-1' },
+                embeds: [{ title: '🎉 PROMO SPESIAL • Kode: GRANDOPENING' }],
+                edit: async (payload: Record<string, unknown>) => {
+                  editedPayload = payload;
+                },
+              };
+            }
+            return new Map([
+              [
+                'msg-old-promo',
+                {
+                  id: 'msg-old-promo',
+                  author: { id: 'bot-1' },
+                  embeds: [{ title: '🎉 PROMO SPESIAL • Kode: GRANDOPENING' }],
+                  edit: async (payload: Record<string, unknown>) => {
+                    editedPayload = payload;
+                  },
+                },
+              ],
+            ]);
+          },
+        },
+      }),
+    },
+  };
+
+  // Fallback discovery updates already-posted promo card and records its messageId
+  const sync1 = await syncPromoAnnouncementMessages({ guild: fakeGuild, gData, promo, botUserId: 'bot-1' });
+  assert.equal(sync1.updated, 1);
+  assert.equal(sync1.discovered, true);
+  assert.equal(promo.announcedMessages?.[0]?.messageId, 'msg-old-promo');
+  assert.ok(editedPayload);
+
+  // Sold-out state flips title to HABIS
+  promo.usedCount = 10;
+  recordPromoAnnouncement(promo, 'ch-promo', 'msg-old-promo');
+  const sync2 = await syncPromoAnnouncementMessages({ guild: fakeGuild, gData, promo, botUserId: 'bot-1' });
+  assert.equal(sync2.updated, 1);
+  assert.equal(sync2.discovered, false);
+  const soldOutJson = buildPromoCardEmbed(promo, 'Linux Store').toJSON();
+  assert.match(soldOutJson.title ?? '', /HABIS/);
+
+  // 3) Strict defaultMemberPermissions on staff/admin commands vs accessible member commands
+  const cmds = buildViennaSlashCommands().map((c) => c.toJSON());
+  const byName = new Map(cmds.map((c) => [c.name, c]));
+  for (const restricted of ['poll', 'say', 'set', 'panel', 'reset', 'inviter', 'announcement', 'hapus', 'warn', 'kick', 'ban', 'timeout', 'rekap', '247']) {
+    assert.ok(
+      Boolean(byName.get(restricted)?.default_member_permissions),
+      `/${restricted} harus memiliki default_member_permissions`
+    );
+  }
+  for (const memberAllowed of ['ping', 'help', 'promo', 'poin', 'toko', 'play', 'queue']) {
+    assert.equal(
+      byName.get(memberAllowed)?.default_member_permissions ?? undefined,
+      undefined,
+      `/${memberAllowed} harus tetap bisa diakses anggota biasa`
+    );
+  }
+});
+
+test('48) Anti-double chat (!aturan, !halo, cara order, inviter log) & prompt rating pasca-ACC', async () => {
+  // 1) Duplicate bot replies for the same trigger message ID keep smallest snowflake ID
+  const deletedReplyIds: string[] = [];
+  const replyMsgs = [
+    {
+      id: '1590000000000000200',
+      author: { id: 'bot-1' },
+      reference: { messageId: 'trig-aturan' },
+      delete: async () => {
+        deletedReplyIds.push('1590000000000000200');
+      },
+    },
+    {
+      id: '1590000000000000100',
+      author: { id: 'bot-1' },
+      reference: { messageId: 'trig-aturan' },
+      delete: async () => {
+        deletedReplyIds.push('1590000000000000100');
+      },
+    },
+    {
+      id: '1590000000000000150',
+      author: { id: 'bot-1' },
+      reference: { messageId: 'trig-other' },
+      delete: async () => {
+        deletedReplyIds.push('1590000000000000150');
+      },
+    },
+  ];
+  const replyRes = await cleanupDuplicateBotReplies({
+    channel: {
+      messages: { fetch: async () => ({ values: () => replyMsgs }) },
+    },
+    botUserId: 'bot-1',
+    triggerMessageId: 'trig-aturan',
+  });
+  assert.equal(replyRes.keptId, '1590000000000000100');
+  assert.deepEqual(replyRes.deletedIds, ['1590000000000000200']);
+  assert.deepEqual(deletedReplyIds, ['1590000000000000200']);
+
+  // 2) Duplicate inviter logs for the same joining member keep smallest snowflake ID
+  const now = Date.now();
+  const deletedInvIds: string[] = [];
+  const invMsgs = [
+    {
+      id: '1590000000000000400',
+      createdTimestamp: now - 2000,
+      author: { id: 'bot-1' },
+      content: '୨୧ · ❀ Welcome to Linux Store ❀ · ୨୧\n⌘ Welcome : <@123456789012345678>\n✿ Invited by : <@999>',
+      delete: async () => {
+        deletedInvIds.push('1590000000000000400');
+      },
+    },
+    {
+      id: '1590000000000000300',
+      createdTimestamp: now - 2100,
+      author: { id: 'bot-1' },
+      content: '୨୧ · ❀ Welcome to Linux Store ❀ · ୨୧\n⌘ Welcome : <@123456789012345678>\n✿ Invited by : <@999>',
+      delete: async () => {
+        deletedInvIds.push('1590000000000000300');
+      },
+    },
+  ];
+  const invRes = await cleanupDuplicateInviterLogs({
+    channel: {
+      messages: { fetch: async () => ({ values: () => invMsgs }) },
+    },
+    botUserId: 'bot-1',
+    memberId: '123456789012345678',
+    now,
+  });
+  assert.equal(invRes.keptId, '1590000000000000300');
+  assert.deepEqual(invRes.deletedIds, ['1590000000000000400']);
+  assert.deepEqual(deletedInvIds, ['1590000000000000400']);
+
+  // 3) Vouch prompt includes target feedback channel <#1586047784182751283> and deduplicates
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, '1530904606589063222');
+  gData.ticket.vouchChannelId = '1586047784182751283';
+  const invoice = {
+    id: 'inv-rating-1',
+    ticketCode: 'rt101',
+    channelId: 'ch-ticket-1',
+    buyerId: 'buyer-1',
+    buyerTag: 'Buyer#0001',
+    product: '100 Robux',
+    amount: 20000,
+    note: '',
+    status: 'paid' as const,
+    invoiceMessageId: '',
+    reviewMessageId: '',
+    submittedById: 'buyer-1',
+    proofUrl: '',
+    createdAt: now,
+    updatedAt: now,
+    createdById: 'buyer-1',
+    createdByTag: 'Buyer#0001',
+  };
+  const sentPayloads: Array<Record<string, unknown>> = [];
+  const fakeTicketCh = {
+    isTextBased: () => true,
+    messages: { fetch: async () => ({ values: () => [] }) },
+    send: async (payload: Record<string, unknown>) => {
+      sentPayloads.push(payload);
+      return { id: 'msg-vouch-1' };
+    },
+  };
+  const firstSent = await sendVouchPromptIfNeeded(fakeTicketCh, gData, invoice, { botUserId: 'bot-1' });
+  assert.equal(firstSent, true);
+  assert.equal(sentPayloads.length, 1);
+  const sentEmbed = (sentPayloads[0].embeds as Array<{ toJSON: () => { title?: string; description?: string } }>)[0].toJSON();
+  assert.match(sentEmbed.title ?? '', /Rating/);
+  assert.match(sentEmbed.description ?? '', /<#1586047784182751283>/);
+  assert.match(sentEmbed.description ?? '', /#rt101/);
+
+  // Calling again when prompt already exists in channel skips sending
+  const existingChannel = {
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => ({
+        values: () => [
+          {
+            id: 'msg-vouch-1',
+            author: { id: 'bot-1', bot: true },
+            embeds: [{ title: sentEmbed.title, description: sentEmbed.description }],
+          },
+        ],
+      }),
+    },
+    send: async (payload: Record<string, unknown>) => {
+      sentPayloads.push(payload);
+      return { id: 'msg-vouch-2' };
+    },
+  };
+  const secondSent = await sendVouchPromptIfNeeded(existingChannel, gData, invoice, { botUserId: 'bot-1' });
+  assert.equal(secondSent, false);
+  assert.equal(sentPayloads.length, 1);
+
+  // Cleanup duplicate vouch prompts keeps smallest ID
+  const deletedVouchIds: string[] = [];
+  const vouchSweep = await cleanupDuplicateVouchPrompts({
+    channel: {
+      messages: {
+        fetch: async () => ({
+          values: () => [
+            {
+              id: '1590000000000000900',
+              author: { id: 'bot-1', bot: true },
+              embeds: [{ title: sentEmbed.title, description: sentEmbed.description }],
+              delete: async () => {
+                deletedVouchIds.push('1590000000000000900');
+              },
+            },
+            {
+              id: '1590000000000000800',
+              author: { id: 'bot-1', bot: true },
+              embeds: [{ title: sentEmbed.title, description: sentEmbed.description }],
+              delete: async () => {
+                deletedVouchIds.push('1590000000000000800');
+              },
+            },
+          ],
+        }),
+      },
+    },
+    botUserId: 'bot-1',
+    ticketCode: 'rt101',
+  });
+  assert.equal(vouchSweep.keptId, '1590000000000000800');
+  assert.deepEqual(vouchSweep.deletedIds, ['1590000000000000900']);
+  assert.deepEqual(deletedVouchIds, ['1590000000000000900']);
+
+  // 4) ACC Produk button handler calls sendVouchPromptIfNeeded (parity with /acc payment)
+  const handlersSource = await fs.readFile(path.join(process.cwd(), 'bot', 'handlers.ts'), 'utf8');
+  const accBtnIdx = handlersSource.indexOf('const accClaim = await deferPublicClaim(interaction);');
+  assert.ok(accBtnIdx > -1, 'ACC Produk button block must exist');
+  const accBtnWindow = handlersSource.slice(accBtnIdx, accBtnIdx + 1200);
+  assert.match(accBtnWindow, /sendVouchPromptIfNeeded\(/, 'ACC Produk button must send rating prompt');
+});
+
+test('49) Level & XP Log: chat, foto, reaction, voice, anti-spam, auto-role 5 tier & tukar diskon Robux', async () => {
+  const {
+    adjustMemberXpOrPoints,
+    awardMessageXp,
+    awardReactionXp,
+    awardVoiceXp,
+    clearLevelSpamStateForTests,
+    computeLevelFromXp,
+    ensureLevelRewardRoles,
+    ensureLevelingData,
+    redeemShopReward,
+  } = await import('../bot/leveling.ts');
+  const { applyPromoCodeToInvoice } = await import('../bot/promo.ts');
+
+  clearLevelSpamStateForTests();
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, '1530904606589063222');
+  const { config } = ensureLevelingData(gData);
+
+  // Verify exact 5 requested role reward tiers exist
+  assert.deepEqual(
+    config.rewards.map((r) => [r.level, r.roleName]),
+    [
+      [5, 'Member Aktif'],
+      [10, 'Regular Customer'],
+      [20, 'Loyal Member'],
+      [35, 'VIP Member'],
+      [50, 'Top Supporter'],
+    ]
+  );
+
+  // 1) Chat XP + cooldown + duplicate + gibberish anti-spam
+  const t0 = 1_798_000_000_000;
+  const r1 = awardMessageXp({
+    gData,
+    guildId: 'g1',
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    content: 'halo semuanya selamat malam!',
+    hasImage: false,
+    now: t0,
+  });
+  assert.equal(r1.awarded, true);
+  assert.equal(r1.xpGained, 15);
+  assert.equal(r1.pointsGained, 15);
+
+  const dup = awardMessageXp({
+    gData,
+    guildId: 'g1',
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    content: 'halo semuanya selamat malam!',
+    hasImage: false,
+    now: t0 + 60_000,
+  });
+  assert.equal(dup.awarded, false);
+  assert.equal(dup.reason, 'duplicate_message');
+
+  const shortSpam = awardMessageXp({
+    gData,
+    guildId: 'g1',
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    content: 'aaaaaaa',
+    hasImage: false,
+    now: t0 + 120_000,
+  });
+  assert.equal(shortSpam.awarded, false);
+
+  // 2) Image XP
+  const img = awardMessageXp({
+    gData,
+    guildId: 'g1',
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    content: '',
+    hasImage: true,
+    now: t0 + 120_000,
+  });
+  assert.equal(img.awarded, true);
+  assert.equal(img.xpGained, 25);
+
+  // 3) Reaction XP + self-reaction blocked
+  const selfReact = awardReactionXp({
+    gData,
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    messageAuthorId: 'u1',
+    emojiName: '👍',
+    now: t0 + 130_000,
+  });
+  assert.equal(selfReact.awarded, false);
+  assert.equal(selfReact.reason, 'self_reaction');
+
+  const reactOk = awardReactionXp({
+    gData,
+    channelId: 'ch-umum',
+    userId: 'u1',
+    userTag: 'User#1',
+    messageAuthorId: 'u2',
+    emojiName: '🔥',
+    now: t0 + 131_000,
+  });
+  assert.equal(reactOk.awarded, true);
+  assert.equal(reactOk.xpGained, 8);
+
+  // 4) Voice XP
+  const voiceOk = awardVoiceXp({
+    gData,
+    channelId: 'vc-1',
+    userId: 'u1',
+    userTag: 'User#1',
+    minutes: 1,
+    now: t0 + 140_000,
+  });
+  assert.equal(voiceOk.awarded, true);
+  assert.equal(voiceOk.xpGained, 10);
+
+  // 5) Level progression + redeem Robux discount voucher (compatible with /promo pakai)
+  const lvCheck = computeLevelFromXp(1000);
+  assert.equal(lvCheck.level, 5);
+  adjustMemberXpOrPoints({
+    gData,
+    userId: 'u1',
+    userTag: 'User#1',
+    xpDelta: 1000,
+    pointsDelta: 300,
+    reason: 'Bonus testing',
+    now: t0 + 150_000,
+  });
+  const levelBeforeRedeem = gData.levelProfiles!.u1.level;
+  const redeem = redeemShopReward({
+    gData,
+    userId: 'u1',
+    userTag: 'User#1',
+    rewardId: 'disc-robux-2k',
+    now: t0 + 160_000,
+  });
+  assert.equal(redeem.ok, true);
+  if (!redeem.ok) return;
+  assert.ok(redeem.generatedPromo);
+  assert.equal(gData.levelProfiles!.u1.level, levelBeforeRedeem, 'Tukar poin tidak boleh menurunkan level');
+
+  const testInv = {
+    id: 'inv-lvl-1',
+    ticketCode: 'lvl01',
+    channelId: 'ch-t1',
+    buyerId: 'u1',
+    buyerTag: 'User#1',
+    product: '100 Robux',
+    amount: 20000,
+    note: '',
+    status: 'unpaid' as const,
+    invoiceMessageId: '',
+    reviewMessageId: '',
+    submittedById: 'u1',
+    proofUrl: '',
+    createdAt: t0 + 170_000,
+    updatedAt: t0 + 170_000,
+    createdById: 'u1',
+    createdByTag: 'User#1',
+  };
+  const promoApplied = applyPromoCodeToInvoice(gData, redeem.generatedPromo!.code, testInv, t0 + 170_000);
+  assert.equal(promoApplied.ok, true);
+  if (promoApplied.ok) {
+    assert.equal(promoApplied.discountAmount, 2000);
+    assert.equal(promoApplied.finalAmount, 18000);
+  }
+
+  // 6) Auto-create 5 roles & reuse on second call (no duplicate roles)
+  const roleCache = new Map<string, { id: string; name: string }>();
+  roleCache.set('existing-1', { id: 'existing-1', name: 'Member Aktif' });
+  let createCalls = 0;
+  const fakeGuild = {
+    roles: {
+      cache: {
+        get: (id: string) => roleCache.get(id),
+        find: (fn: (r: { id: string; name: string }) => boolean) => {
+          for (const r of roleCache.values()) {
+            if (fn(r)) return r;
+          }
+          return undefined;
+        },
+      },
+      fetch: async () => roleCache,
+      create: async (opts: { name: string }) => {
+        createCalls += 1;
+        const created = { id: `role-new-${createCalls}`, name: opts.name };
+        roleCache.set(created.id, created);
+        return created;
+      },
+    },
+  } as unknown as Parameters<typeof ensureLevelRewardRoles>[0];
+
+  const sync1 = await ensureLevelRewardRoles(fakeGuild, gData);
+  assert.equal(sync1.reused.length, 1);
+  assert.equal(sync1.created.length, 4);
+  assert.equal(sync1.failed.length, 0);
+
+  const sync2 = await ensureLevelRewardRoles(fakeGuild, gData);
+  assert.equal(sync2.reused.length, 5);
+  assert.equal(sync2.created.length, 0);
+
+  // 7) Slash command /level registered
+  const cmds = buildViennaSlashCommands().map((c) => c.toJSON());
+  assert.ok(cmds.some((c) => c.name === 'level'), '/level harus terdaftar');
+});
+
+test('50) Katalog Produk Global lintas server: simpan sekali & kirim ke server mana saja', async () => {
+  const { applySharedProductToGuild, upsertSharedProductFromManual } = await import('../bot/store.ts');
+  const store = structuredClone(DEFAULT_STORE);
+  const gLinux = ensureGuildData(store, '1530904606589063222');
+  const gOther = ensureGuildData(store, '1165229674402676779');
+  const now = Date.now();
+  const originProd = {
+    id: 'prd-orig-1',
+    code: 'RBX-100',
+    name: '100 Robux',
+    price: 20000,
+    description: 'Proses cepat via gift/gamepass',
+    imageUrl: 'https://example.com/rbx.png',
+    channelId: 'ch-linux-1',
+    footer: 'Linux Store',
+    sellerName: 'Akmal',
+    sellerUserId: '1263113455108624485',
+    messageId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  gLinux.products.push(originProd);
+
+  const shared = upsertSharedProductFromManual(store, originProd, '1530904606589063222', 'Linux Store');
+  assert.equal(store.sharedProducts?.length, 1);
+  assert.equal(shared.code, 'RBX-100');
+  assert.equal(shared.originGuildName, 'Linux Store');
+
+  // Updating same product code refreshes existing global entry instead of duplicating
+  const updated = upsertSharedProductFromManual(store, { ...originProd, price: 19000 }, '1530904606589063222', 'Linux Store');
+  assert.equal(store.sharedProducts?.length, 1);
+  assert.equal(updated.price, 19000);
+
+  // Applying to a second guild creates a usable local Buy product cleanly
+  const synced1 = applySharedProductToGuild(store, gOther, updated, 'ch-honey-1');
+  assert.equal(gOther.products.length, 1);
+  assert.equal(synced1.price, 19000);
+  assert.equal(synced1.channelId, 'ch-honey-1');
+
+  // Re-applying updates the existing target guild entry without duplicating
+  const synced2 = applySharedProductToGuild(store, gOther, { ...updated, price: 18500 }, 'ch-honey-2');
+  assert.equal(gOther.products.length, 1);
+  assert.equal(synced2.price, 18500);
+  assert.equal(synced2.channelId, 'ch-honey-2');
 });
 
 
