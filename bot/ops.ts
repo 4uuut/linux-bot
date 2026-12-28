@@ -716,10 +716,12 @@ export async function runTicketRemindersTick(params: {
       const autoCloseMs = cfg.autoCloseAfterMinutes > 0 ? cfg.autoCloseAfterMinutes * 60_000 : 0;
 
       for (const ticket of [...gData.activeTickets]) {
-        const hasPaidInvoice = gData.invoices.some(
-          (i) => i.channelId === ticket.channelId && i.status === 'paid'
+        const hasSettledOrPendingInvoice = gData.invoices.some(
+          (i) =>
+            i.channelId === ticket.channelId &&
+            (i.status === 'paid' || i.status === 'pending')
         );
-        if (hasPaidInvoice) continue;
+        if (hasSettledOrPendingInvoice) continue;
         const unpaidInv = gData.invoices.find(
           (i) => i.channelId === ticket.channelId && i.status === 'unpaid'
         );
@@ -745,10 +747,36 @@ export async function runTicketRemindersTick(params: {
           continue;
         }
 
+        // Send at most ONE friendly reminder per ticket/unpaid invoice so we never spam every 20 minutes
+        if (lastRem > 0) continue;
+
         const threshold = unpaidInv ? unpaidRemindMs : remindMs;
-        if (idleMs >= threshold && now - lastRem >= threshold) {
+        if (idleMs >= threshold) {
           const ch = guild.channels.cache.get(ticket.channelId);
           if (ch && ch.isTextBased() && 'send' in ch) {
+            const botUserId = client.user?.id ?? '';
+            const msgApi = (ch as { messages?: { fetch?: (opts: { limit: number }) => Promise<{ values?: () => Iterable<{ author?: { id?: string }; content?: string }> }> } }).messages;
+            if (botUserId && typeof msgApi?.fetch === 'function') {
+              try {
+                const recent = await msgApi.fetch({ limit: 10 });
+                const list = [...(recent?.values?.() ?? [])];
+                const alreadySent = list.some(
+                  (m) =>
+                    m.author?.id === botUserId &&
+                    typeof m.content === 'string' &&
+                    (m.content.startsWith('⏰') || m.content.toLowerCase().includes('pengingat ramah'))
+                );
+                if (alreadySent) {
+                  ticket.lastReminderAt = now;
+                  if (unpaidInv) unpaidInv.lastReminderAt = now;
+                  dirty = true;
+                  continue;
+                }
+              } catch {
+                // Proceed if missing ReadMessageHistory permission
+              }
+            }
+
             const text = cfg.remindMessage.replace(/\{user\}/g, `<@${ticket.userId}>`);
             await ch.send({
               content: `⏰ ${text}`,

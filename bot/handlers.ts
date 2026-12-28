@@ -2627,34 +2627,96 @@ async function purgeChannelMessages(
   return { deleted, failed };
 }
 
+interface WelcomeDedupMessageLike {
+  id: string;
+  createdTimestamp?: number;
+  author?: { id?: string };
+  content?: string;
+  attachments?: {
+    first?: () => { size?: number } | undefined;
+    values?: () => Iterable<{ size?: number }>;
+  };
+  delete?: () => Promise<unknown>;
+}
+
 interface WelcomeChannelLike {
   send: (payload: Record<string, unknown>) => Promise<unknown>;
   messages?: {
     fetch?: (opts: { limit: number }) => Promise<{
-      values?: () => Iterable<{
-        id: string;
-        createdTimestamp?: number;
-        author?: { id?: string };
-        content?: string;
-        delete?: () => Promise<unknown>;
-      }>;
+      values?: () => Iterable<WelcomeDedupMessageLike>;
     }>;
   };
 }
 
+function getAttachmentSize(msg: WelcomeDedupMessageLike): number {
+  const first = msg.attachments?.first?.();
+  if (typeof first?.size === 'number') return first.size;
+  const values = msg.attachments?.values?.();
+  if (values) {
+    let maxSize = 0;
+    for (const att of values) {
+      if (typeof att?.size === 'number' && att.size > maxSize) {
+        maxSize = att.size;
+      }
+    }
+    return maxSize;
+  }
+  return 0;
+}
+
 function isRecentWelcomeMessageForMember(
-  msg: { id: string; createdTimestamp?: number; author?: { id?: string }; content?: string },
+  msg: WelcomeDedupMessageLike,
   botUserId: string,
   memberId: string,
   now: number
 ): boolean {
   if (msg.author?.id !== botUserId) return false;
-  if (typeof msg.createdTimestamp === 'number' && now - msg.createdTimestamp > 60_000) return false;
+  if (typeof msg.createdTimestamp === 'number' && now - msg.createdTimestamp > 120_000) return false;
   const content = msg.content ?? '';
   return (
     content.includes(`<@${memberId}>`) ||
     (content.toLowerCase().includes('welcome') && content.includes(memberId))
   );
+}
+
+export async function cleanupDuplicateWelcomeMessages(params: {
+  channel: WelcomeChannelLike | null | undefined;
+  botUserId: string;
+  memberId: string;
+  now?: number;
+}): Promise<{ keptId: string | null; deletedIds: string[] }> {
+  const { channel, botUserId, memberId, now = Date.now() } = params;
+  if (!channel?.messages?.fetch || !botUserId || !memberId) {
+    return { keptId: null, deletedIds: [] };
+  }
+  let list: WelcomeDedupMessageLike[] = [];
+  try {
+    const fetched = await channel.messages.fetch({ limit: 10 });
+    list = [...(fetched?.values?.() ?? [])];
+  } catch {
+    return { keptId: null, deletedIds: [] };
+  }
+  const matches = list.filter((m) => isRecentWelcomeMessageForMember(m, botUserId, memberId, now));
+  if (matches.length <= 1) {
+    return { keptId: matches[0]?.id ?? null, deletedIds: [] };
+  }
+  // Deterministically keep the message with the largest rendered banner image (tie-break: oldest snowflake)
+  matches.sort((a, b) => {
+    const sizeDiff = getAttachmentSize(b) - getAttachmentSize(a);
+    if (sizeDiff !== 0) return sizeDiff;
+    return compareSnowflakeAsc(a.id, b.id);
+  });
+  const kept = matches[0];
+  const deletedIds: string[] = [];
+  for (const dup of matches.slice(1)) {
+    try {
+      await dup.delete?.();
+      deletedIds.push(dup.id);
+    } catch {
+      // Ignore missing ManageMessages or already-deleted message
+    }
+  }
+  return { keptId: kept.id, deletedIds };
 }
 
 async function sendWelcomeForMember(
@@ -2725,26 +2787,17 @@ async function sendWelcomeForMember(
     ctx.pushLog('welcome', `Welcome card dikirim untuk ${member.user.tag}`, member.guild.name);
 
     if (dedupeChannel && sentMsg?.id && typeof channel.messages?.fetch === 'function') {
-      const keptId = sentMsg.id;
-      const cleanupTimer = setTimeout(() => {
-        void (async () => {
-          try {
-            const recent = await channel.messages?.fetch?.({ limit: 8 });
-            const now = Date.now();
-            const messages = [...(recent?.values?.() ?? [])];
-            const duplicates = messages.filter(
-              (m) => m.id !== keptId && isRecentWelcomeMessageForMember(m, botUserId, member.id, now)
-            );
-            for (const dup of duplicates) {
-              await dup.delete?.().catch(() => undefined);
-            }
-          } catch {
-            // Ignore missing ManageMessages or fetch failures
-          }
-        })();
-      }, 2500);
-      if (typeof (cleanupTimer as { unref?: () => void }).unref === 'function') {
-        (cleanupTimer as { unref: () => void }).unref();
+      for (const delayMs of [1500, 5500]) {
+        const cleanupTimer = setTimeout(() => {
+          void cleanupDuplicateWelcomeMessages({
+            channel,
+            botUserId,
+            memberId: member.id,
+          });
+        }, delayMs);
+        if (typeof (cleanupTimer as { unref?: () => void }).unref === 'function') {
+          (cleanupTimer as { unref: () => void }).unref();
+        }
       }
     }
 
@@ -2762,10 +2815,10 @@ function isRecentInviterLogForMember(
   now: number
 ): boolean {
   if (!msg || msg.author?.id !== botUserId) return false;
-  if (typeof msg.createdTimestamp === 'number' && now - msg.createdTimestamp > 60_000) return false;
+  if (typeof msg.createdTimestamp === 'number' && now - msg.createdTimestamp > 120_000) return false;
   const content = msg.content ?? '';
   if (!content.includes(`<@${memberId}>`) && !content.includes(memberId)) return false;
-  return /invit|welcome|diundang/i.test(content);
+  return /invit|welcome|diundang|total invite/i.test(content);
 }
 
 export async function cleanupDuplicateInviterLogs(params: {
@@ -2851,15 +2904,17 @@ async function sendInviterLogForMember(
   );
 
   if (botUserId && typeof channel.messages?.fetch === 'function') {
-    const cleanupTimer = setTimeout(() => {
-      void cleanupDuplicateInviterLogs({
-        channel,
-        botUserId,
-        memberId: member.id,
-      });
-    }, 2000);
-    if (typeof (cleanupTimer as { unref?: () => void }).unref === 'function') {
-      (cleanupTimer as { unref: () => void }).unref();
+    for (const delayMs of [1500, 5500]) {
+      const cleanupTimer = setTimeout(() => {
+        void cleanupDuplicateInviterLogs({
+          channel,
+          botUserId,
+          memberId: member.id,
+        });
+      }, delayMs);
+      if (typeof (cleanupTimer as { unref?: () => void }).unref === 'function') {
+        (cleanupTimer as { unref: () => void }).unref();
+      }
     }
   }
   return true;

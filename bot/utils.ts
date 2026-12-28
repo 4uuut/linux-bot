@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas';
 import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
 import type { Client, Guild, GuildMember } from 'discord.js';
 import { getImageCacheDir, getUploadedAssetsDir } from './store.ts';
@@ -483,6 +483,15 @@ function drawScenicWelcomeBackground(
   }
 }
 
+function resolveWelcomeFontFamily(): string {
+  const preferred = ['Noto Sans', 'Liberation Sans', 'DejaVu Sans', 'Arial', 'sans-serif'];
+  const available = new Set(GlobalFonts.families.map((f) => f.family));
+  for (const name of preferred) {
+    if (available.has(name)) return name;
+  }
+  return 'sans-serif';
+}
+
 export async function renderWelcomeBannerBuffer(
   member: GuildMember,
   backgroundUrl: string
@@ -491,6 +500,7 @@ export async function renderWelcomeBannerBuffer(
   const height = 250;
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
+  const fontFamily = resolveWelcomeFontFamily();
 
   let bgLoaded = false;
   if (backgroundUrl.trim()) {
@@ -520,33 +530,56 @@ export async function renderWelcomeBannerBuffer(
   const avatarY = 84;
   const avatarR = 60;
 
-  try {
-    const avatarUrl = member.user.displayAvatarURL({ extension: 'png', size: 256 });
-    const res = await fetch(avatarUrl, { signal: AbortSignal.timeout(5000) });
-    if (res.ok) {
-      const avatarBuf = Buffer.from(await res.arrayBuffer());
-      const avatarImg = await loadImage(avatarBuf);
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
-      ctx.closePath();
-      ctx.clip();
-      ctx.drawImage(avatarImg, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
-      ctx.restore();
-    } else {
-      throw new Error('Avatar fetch failed');
+  let avatarDrawn = false;
+  const candidateUrls: string[] = [];
+  if (typeof member.user?.displayAvatarURL === 'function') {
+    candidateUrls.push(member.user.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true }));
+  }
+  const guildAvatarFn = (member as { displayAvatarURL?: (opts: { extension: 'png'; size: 256; forceStatic: true }) => string }).displayAvatarURL;
+  if (typeof guildAvatarFn === 'function') {
+    const guildUrl = guildAvatarFn.call(member, { extension: 'png', size: 256, forceStatic: true });
+    if (guildUrl && !candidateUrls.includes(guildUrl)) candidateUrls.push(guildUrl);
+  }
+
+  for (const url of candidateUrls) {
+    if (avatarDrawn) break;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+        if (!res.ok) continue;
+        const avatarBuf = Buffer.from(await res.arrayBuffer());
+        const avatarImg = await loadImage(avatarBuf);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
+        ctx.closePath();
+        ctx.clip();
+        ctx.drawImage(avatarImg, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
+        ctx.restore();
+        avatarDrawn = true;
+        break;
+      } catch {
+        // Retry once on transient timeout/network blip
+      }
     }
-  } catch {
-    ctx.fillStyle = '#090D16';
+  }
+
+  if (!avatarDrawn) {
+    const discGrad = ctx.createRadialGradient(avatarX, avatarY - 18, 6, avatarX, avatarY, avatarR);
+    discGrad.addColorStop(0, '#0E3A6E');
+    discGrad.addColorStop(1, '#061529');
+    ctx.fillStyle = discGrad;
     ctx.beginPath();
     ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
     ctx.fill();
-    const initial = (member.displayName || member.user.username || 'V').trim().charAt(0).toUpperCase() || 'V';
+    const initial = (member.displayName || member.user.username || 'L').trim().charAt(0).toUpperCase() || 'L';
+    ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#FFC400';
-    ctx.font = '800 44px sans-serif';
-    ctx.fillText(initial, avatarX, avatarY);
+    ctx.font = `bold 44px "${fontFamily}", sans-serif`;
+    ctx.fillText(initial, avatarX, avatarY + 2);
+    ctx.restore();
   }
 
   ctx.strokeStyle = '#FFC400';
@@ -558,15 +591,15 @@ export async function renderWelcomeBannerBuffer(
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
   ctx.shadowBlur = 8;
   ctx.shadowOffsetY = 2;
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = '900 42px sans-serif';
+  ctx.font = `bold 42px "${fontFamily}", sans-serif`;
   ctx.fillText('WELCOME', avatarX, 184, 430);
 
   ctx.fillStyle = '#FFC400';
-  ctx.font = '700 18px sans-serif';
+  ctx.font = `bold 18px "${fontFamily}", sans-serif`;
   const displayName = (member.displayName || member.user.username).slice(0, 32);
   ctx.fillText(displayName, avatarX, 207, 600);
   ctx.restore();

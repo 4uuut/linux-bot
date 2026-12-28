@@ -27,6 +27,7 @@ import {
   cleanupDuplicateOrphanTicketChannel,
   cleanupDuplicateQrisMessages,
   cleanupDuplicateVouchPrompts,
+  cleanupDuplicateWelcomeMessages,
   sendVouchPromptIfNeeded,
   getEffectiveSellerRef,
   handleButton,
@@ -5153,6 +5154,173 @@ test('53) Hapus DM transkrip tiket & kirim DM notifikasi pembelian baru ke penju
   freshStore.guilds['1530904606589063222'].ticket.dmTranscript = true;
   const merged = ensureGuildData(freshStore, '1530904606589063222');
   assert.equal(merged.ticket.dmTranscript, false);
+});
+
+test('54) Stop spam reminder tiket 20 menit, skip invoice pending & dedup welcome banner deterministik', async () => {
+  const { runTicketRemindersTick } = await import('../bot/ops.ts');
+  const now = 1_790_000_000_000;
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, '1530904606589063222');
+  gData.reminderConfig = {
+    enabled: true,
+    remindAfterMinutes: 30,
+    unpaidRemindAfterMinutes: 20,
+    autoCloseAfterMinutes: 0,
+    remindMessage: 'Halo {user}, pengingat ramah: tiket/pembayaran kamu masih menunggu konfirmasi.',
+  };
+
+  const sentReminders: string[] = [];
+  const channelMsgs: Array<{ author: { id: string }; content: string }> = [];
+  const ticketCh = {
+    isTextBased: () => true,
+    messages: {
+      fetch: async () => ({ values: () => channelMsgs }),
+    },
+    send: async (payload: { content: string }) => {
+      sentReminders.push(payload.content);
+      channelMsgs.push({ author: { id: 'bot-1' }, content: payload.content });
+    },
+  };
+
+  // Ticket 1: unpaid & idle 25 minutes -> should remind ONCE, NOT again at 45m/65m
+  gData.activeTickets.push({
+    code: 't-unpaid',
+    channelId: 'ch-unpaid',
+    userId: 'user-rey',
+    username: 'Rey',
+    type: 'purchase',
+    createdAt: now - 25 * 60_000,
+    lastActivityAt: now - 25 * 60_000,
+  });
+  gData.invoices.push({
+    id: 'inv-unpaid',
+    ticketCode: 't-unpaid',
+    channelId: 'ch-unpaid',
+    invoiceMessageId: '',
+    reviewMessageId: null,
+    buyerId: 'user-rey',
+    submittedById: 'user-rey',
+    product: '100 Robux',
+    amount: 20000,
+    proofUrl: null,
+    status: 'unpaid',
+    createdAt: now - 25 * 60_000,
+    updatedAt: now - 25 * 60_000,
+  });
+
+  // Ticket 2: pending invoice (proof uploaded) -> should NOT remind buyer
+  const pendingSent: string[] = [];
+  gData.activeTickets.push({
+    code: 't-pending',
+    channelId: 'ch-pending',
+    userId: 'user-b',
+    username: 'BuyerB',
+    type: 'purchase',
+    createdAt: now - 60 * 60_000,
+    lastActivityAt: now - 60 * 60_000,
+  });
+  gData.invoices.push({
+    id: 'inv-pending',
+    ticketCode: 't-pending',
+    channelId: 'ch-pending',
+    invoiceMessageId: '',
+    reviewMessageId: 'rev-1',
+    buyerId: 'user-b',
+    submittedById: 'user-b',
+    product: '200 Robux',
+    amount: 40000,
+    proofUrl: 'https://cdn.discordapp.com/proof.png',
+    status: 'pending',
+    createdAt: now - 60 * 60_000,
+    updatedAt: now - 60 * 60_000,
+  });
+
+  const fakeClient = {
+    user: { id: 'bot-1' },
+    guilds: {
+      cache: new Map([
+        [
+          '1530904606589063222',
+          {
+            channels: {
+              cache: new Map<string, unknown>([
+                ['ch-unpaid', ticketCh],
+                [
+                  'ch-pending',
+                  {
+                    isTextBased: () => true,
+                    send: async (p: { content: string }) => {
+                      pendingSent.push(p.content);
+                    },
+                  },
+                ],
+              ]),
+            },
+          },
+        ],
+      ]),
+    },
+  };
+
+  // First tick sends exactly 1 reminder to ch-unpaid, 0 to ch-pending
+  const r1 = await runTicketRemindersTick({ client: fakeClient as never, store, now });
+  assert.equal(r1.reminded, 1);
+  assert.equal(sentReminders.length, 1);
+  assert.equal(pendingSent.length, 0);
+
+  // Subsequent ticks 20m, 40m, 60m later send ZERO more reminders
+  const r2 = await runTicketRemindersTick({ client: fakeClient as never, store, now: now + 20 * 60_000 });
+  const r3 = await runTicketRemindersTick({ client: fakeClient as never, store, now: now + 60 * 60_000 });
+  assert.equal(r2.reminded, 0);
+  assert.equal(r3.reminded, 0);
+  assert.equal(sentReminders.length, 1);
+
+  // Fresh store (simulating 2nd instance without lastReminderAt) sees ⏰ already in channel -> skips
+  const store2 = structuredClone(store);
+  store2.guilds['1530904606589063222'].activeTickets[0].lastReminderAt = undefined;
+  store2.guilds['1530904606589063222'].invoices[0].lastReminderAt = undefined;
+  const rDup = await runTicketRemindersTick({ client: fakeClient as never, store: store2, now: now + 25 * 60_000 });
+  assert.equal(rDup.reminded, 0);
+  assert.equal(sentReminders.length, 1);
+
+  // Welcome dedup deterministically keeps the larger valid banner attachment over a smaller broken duplicate
+  const deletedWelcomeIds: string[] = [];
+  const welcomeRes = await cleanupDuplicateWelcomeMessages({
+    channel: {
+      send: async () => ({}),
+      messages: {
+        fetch: async () => ({
+          values: () => [
+            {
+              id: '1590000000000000100',
+              createdTimestamp: now - 3000,
+              author: { id: 'bot-1' },
+              content: 'Welcome, <@444555666777888999>!',
+              attachments: { first: () => ({ size: 42000 }) },
+              delete: async () => {
+                deletedWelcomeIds.push('1590000000000000100');
+              },
+            },
+            {
+              id: '1590000000000000200',
+              createdTimestamp: now - 2000,
+              author: { id: 'bot-1' },
+              content: 'Welcome, <@444555666777888999>!',
+              attachments: { first: () => ({ size: 95000 }) },
+              delete: async () => {
+                deletedWelcomeIds.push('1590000000000000200');
+              },
+            },
+          ],
+        }),
+      },
+    },
+    botUserId: 'bot-1',
+    memberId: '444555666777888999',
+    now,
+  });
+  assert.equal(welcomeRes.keptId, '1590000000000000200');
+  assert.deepEqual(deletedWelcomeIds, ['1590000000000000100']);
 });
 
 
