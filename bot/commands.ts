@@ -811,6 +811,16 @@ export function buildViennaSlashCommands() {
       )
       .addStringOption((opt) =>
         opt.setName('kode_tiket').setDescription('Kode tiket opsional').setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Mode kompatibilitas QRIS (default: Dinamis 010212)')
+          .addChoices(
+            { name: 'Dinamis (010212)', value: 'dynamic' },
+            { name: 'Statis + Nominal (010211)', value: 'static_amount' }
+          )
+          .setRequired(false)
       ),
 
     new SlashCommandBuilder()

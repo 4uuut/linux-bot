@@ -124,6 +124,7 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
   // 3) Dynamic QRIS preview
   const [qrisAmount, setQrisAmount] = useState('25000');
   const [qrisTicketCode, setQrisTicketCode] = useState('ORD-001');
+  const [qrisMode, setQrisMode] = useState<'dynamic' | 'static_amount'>('dynamic');
   const [qrisPreviewUrl, setQrisPreviewUrl] = useState('');
   const [qrisDynamicPayload, setQrisDynamicPayload] = useState('');
   const [generatingQris, setGeneratingQris] = useState(false);
@@ -313,6 +314,7 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
           qrisStaticPayload,
           amount: Number(qrisAmount),
           ticketCode: qrisTicketCode,
+          mode: qrisMode,
         }),
       });
       const body = (await res.json()) as {
@@ -854,7 +856,7 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
                 </div>
               )}
             </div>
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-4">
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-slate-400">Nominal Uji (Rp)</label>
                 <input
@@ -873,6 +875,17 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
                   onChange={(e) => setQrisTicketCode(e.target.value)}
                   className="w-full rounded-xl border border-slate-700 bg-[#040B18] px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
                 />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-400">Mode QRIS</label>
+                <select
+                  value={qrisMode}
+                  onChange={(e) => setQrisMode(e.target.value as 'dynamic' | 'static_amount')}
+                  className="w-full rounded-xl border border-slate-700 bg-[#040B18] px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="dynamic">Dinamis (010212)</option>
+                  <option value="static_amount">Statis + Nominal (010211)</option>
+                </select>
               </div>
               <div className="flex items-end">
                 <button

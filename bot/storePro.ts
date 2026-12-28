@@ -188,8 +188,10 @@ function parseEmvTlv(raw: string): Array<{ tag: string; value: string }> | null 
 
 export function buildDynamicQrisPayload(
   staticPayload: string,
-  amountRupiah: number
-): { ok: true; payload: string; amount: number } | { ok: false; error: string } {
+  amountRupiah: number,
+  options?: { mode?: 'dynamic' | 'static_amount' }
+): { ok: true; payload: string; amount: number; mode: 'dynamic' | 'static_amount' } | { ok: false; error: string } {
+  const mode = options?.mode === 'static_amount' ? 'static_amount' : 'dynamic';
   const cleaned = staticPayload.trim().replace(/[\r\n]+/g, '');
   if (!cleaned || cleaned.length < 32 || !cleaned.startsWith('000201')) {
     return { ok: false, error: 'Payload QRIS statis tidak valid (harus diawali 000201).' };
@@ -211,7 +213,7 @@ export function buildDynamicQrisPayload(
   for (const item of tlv) {
     if (item.tag === '63' || item.tag === '54') continue;
     if (item.tag === '01') {
-      out.push({ tag: '01', value: '12' }); // Dynamic QRIS
+      out.push({ tag: '01', value: mode === 'static_amount' ? '11' : '12' });
       continue;
     }
     if (item.tag === '58' && !insertedAmount) {
@@ -228,7 +230,7 @@ export function buildDynamicQrisPayload(
     out.map((entry) => `${entry.tag}${String(entry.value.length).padStart(2, '0')}${entry.value}`).join('') +
     '6304';
   const crc = computeCrc16Ccitt(body);
-  return { ok: true, payload: `${body}${crc}`, amount: safeAmount };
+  return { ok: true, payload: `${body}${crc}`, amount: safeAmount, mode };
 }
 
 export interface QrisMetadata {
@@ -343,8 +345,8 @@ export async function renderDynamicQrisCardBuffer(params: {
   storeName?: string;
 }): Promise<Buffer> {
   const { payload, amount, ticketCode, storeName = 'Linux Store' } = params;
-  const width = 620;
-  const height = 740;
+  const width = 720;
+  const height = 860;
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext('2d');
   const font = resolveCanvasFont();
@@ -359,49 +361,52 @@ export async function renderDynamicQrisCardBuffer(params: {
   ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.roundRect(18, 18, width - 36, height - 36, 26);
+  ctx.roundRect(18, 18, width - 36, height - 36, 28);
   ctx.stroke();
 
   ctx.fillStyle = '#38BDF8';
-  ctx.font = `bold 20px ${font}`;
+  ctx.font = `bold 22px ${font}`;
   ctx.textAlign = 'center';
-  ctx.fillText('QRIS PEMBAYARAN DINAMIS', width / 2, 66);
+  ctx.fillText('QRIS PEMBAYARAN DINAMIS', width / 2, 70);
 
   ctx.fillStyle = '#F0F9FF';
-  ctx.font = `bold 32px ${font}`;
-  ctx.fillText(storeName.slice(0, 28), width / 2, 108);
+  ctx.font = `bold 36px ${font}`;
+  ctx.fillText(storeName.slice(0, 28), width / 2, 116);
 
-  const qrSize = 420;
+  const qrSize = 512;
+  const qrPad = 24;
   const qrCanvas = createCanvas(qrSize, qrSize);
   await QRCode.toCanvas(qrCanvas as never, payload, {
     width: qrSize,
-    margin: 2,
+    margin: 4,
     errorCorrectionLevel: 'M',
-    color: { dark: '#040B18', light: '#FFFFFF' },
+    color: { dark: '#000000', light: '#FFFFFF' },
   });
 
-  const qrX = (width - qrSize - 32) / 2;
-  const qrY = 136;
+  const qrX = (width - qrSize - qrPad * 2) / 2;
+  const qrY = 148;
   ctx.fillStyle = '#FFFFFF';
   ctx.beginPath();
-  ctx.roundRect(qrX, qrY, qrSize + 32, qrSize + 32, 22);
+  ctx.roundRect(qrX, qrY, qrSize + qrPad * 2, qrSize + qrPad * 2, 24);
   ctx.fill();
-  ctx.drawImage(qrCanvas, qrX + 16, qrY + 16, qrSize, qrSize);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(qrCanvas, qrX + qrPad, qrY + qrPad, qrSize, qrSize);
+  ctx.imageSmoothingEnabled = true;
 
   ctx.fillStyle = '#94A3B8';
-  ctx.font = `bold 18px ${font}`;
-  ctx.fillText('TOTAL TAGIHAN OTOMATIS', width / 2, 622);
+  ctx.font = `bold 20px ${font}`;
+  ctx.fillText('TOTAL TAGIHAN OTOMATIS', width / 2, 756);
 
   ctx.fillStyle = '#7DD3FC';
-  ctx.font = `bold 44px ${font}`;
-  ctx.fillText(formatRupiah(amount), width / 2, 670);
+  ctx.font = `bold 48px ${font}`;
+  ctx.fillText(formatRupiah(amount), width / 2, 808);
 
   ctx.fillStyle = '#CBD5E1';
-  ctx.font = `16px ${font}`;
+  ctx.font = `17px ${font}`;
   const note = ticketCode
     ? `Tiket #${ticketCode} · Scan dengan semua e-wallet & mobile banking`
     : 'Scan dengan semua e-wallet & mobile banking';
-  ctx.fillText(note, width / 2, 704);
+  ctx.fillText(note, width / 2, 838);
 
   return canvas.toBuffer('image/png');
 }

@@ -1539,7 +1539,9 @@ test('manual product publishes to chosen channel, Buy auto-creates format + QRIS
   assert.match(welcomeJson, /COMP-01/);
   assert.match(welcomeJson, /Completed Pack/);
   assert.match(welcomeJson, /Rp 15\.000/);
-  assert.match(welcomeJson, /vienna_ticket_qris:/);
+  assert.doesNotMatch(welcomeJson, /vienna_ticket_qris:/);
+  assert.doesNotMatch(welcomeJson, /vienna_qris_acc:/);
+  assert.match(welcomeJson, /vienna_ticket_close:/);
 
   assert.equal(gData.invoices.length, 1);
   assert.equal(gData.invoices[0].product, 'Completed Pack [COMP-01]');
@@ -2506,8 +2508,9 @@ test('Penanggung Jawab can ACC Produk and Close Ticket, unrelated members are bl
   assert.equal(ticket.sellerName, '@penjual_robux');
 
   const welcomeJson = JSON.stringify(ticketMessages[0].components);
-  assert.match(welcomeJson, /vienna_qris_acc:/);
-  assert.match(welcomeJson, /ACC Produk/);
+  assert.doesNotMatch(welcomeJson, /vienna_ticket_qris:/);
+  assert.doesNotMatch(welcomeJson, /vienna_qris_acc:/);
+  assert.match(welcomeJson, /vienna_ticket_close:/);
   assert.doesNotMatch(welcomeJson, /Close Ticket \(Admin\)/);
   assert.match(welcomeJson, /RBX100/);
   assert.match(welcomeJson, new RegExp(`<@${sellerId}>`));
@@ -5485,8 +5488,8 @@ test('57. Store Pro toolkit: tax calc, dynamic QRIS, queue ETA, wallet/reseller,
       storeName: 'Linux Store',
     });
     const rendered = await loadImage(pngBuf);
-    assert.equal(rendered.width, 620);
-    assert.equal(rendered.height, 740);
+    assert.equal(rendered.width, 720);
+    assert.equal(rendered.height, 860);
     const decodedBack = await decodeQrisPayloadFromImageBuffer(pngBuf);
     assert.equal(decodedBack.ok, true);
     if (decodedBack.ok) {
@@ -5497,6 +5500,13 @@ test('57. Store Pro toolkit: tax calc, dynamic QRIS, queue ETA, wallet/reseller,
     }
     const parsedMeta = parseQrisMetadata(dyn.payload);
     assert.equal(parsedMeta?.merchantCity, 'JAKARTA');
+  }
+  const staticAmt = buildDynamicQrisPayload(staticPayload, 25000, { mode: 'static_amount' });
+  assert.equal(staticAmt.ok, true);
+  if (staticAmt.ok) {
+    assert.match(staticAmt.payload, /010211/);
+    assert.match(staticAmt.payload, /5405250005802ID/);
+    assert.equal(staticAmt.payload.slice(-4), computeCrc16Ccitt(staticAmt.payload.slice(0, -4)));
   }
   const invalidDyn = buildDynamicQrisPayload('INVALID_QRIS', 10000);
   assert.equal(invalidDyn.ok, false);

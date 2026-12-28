@@ -5280,8 +5280,9 @@ app.post('/api/bot/store-pro/qris', async (req: Request, res: Response) => {
       : cfg.qrisStaticPayload;
   const amount = Math.floor(Number(body.amount));
   const ticketCode = typeof body.ticketCode === 'string' ? body.ticketCode.trim().slice(0, 20) : undefined;
+  const mode = body.mode === 'static_amount' ? 'static_amount' : 'dynamic';
 
-  const built = buildDynamicQrisPayload(rawStatic, amount);
+  const built = buildDynamicQrisPayload(rawStatic, amount, { mode });
   if (!built.ok) {
     res.status(400).json({ error: built.error });
     return;
@@ -5296,6 +5297,7 @@ app.post('/api/bot/store-pro/qris', async (req: Request, res: Response) => {
     });
     res.json({
       ok: true,
+      mode: built.mode,
       payload: built.payload,
       amount: built.amount,
       imageDataUrl: `data:image/png;base64,${buffer.toString('base64')}`,

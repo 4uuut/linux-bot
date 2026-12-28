@@ -1588,7 +1588,7 @@ function buildPurchaseWelcomeCard(params: {
     '• Catatan          : (isi detail/jumlah bila ada)',
   ].join('\n');
   const guide =
-    'Ketik **qris** / **kris** / **kode pembayaran** di channel ini atau tekan tombol **Kirim QRIS** di bawah jika ingin langsung membayar dengan QRIS.';
+    'Ketik **qris** / **kris** / **kode pembayaran** di channel ini jika ingin langsung membayar dengan QRIS.';
 
   const rows: ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>[] = [];
   if (!productCode && products.length > 0) {
@@ -1611,16 +1611,6 @@ function buildPurchaseWelcomeCard(params: {
   rows.push(
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
-        .setCustomId(`vienna_ticket_qris:${invoiceId}`)
-        .setLabel('Kirim QRIS')
-        .setEmoji('💳')
-        .setStyle(ButtonStyle.Primary),
-      new ButtonBuilder()
-        .setCustomId(`vienna_qris_acc:${invoiceId}`)
-        .setLabel('ACC Produk')
-        .setEmoji('✅')
-        .setStyle(ButtonStyle.Success),
-      new ButtonBuilder()
         .setCustomId(`vienna_ticket_close:${ticketCode}`)
         .setLabel(sellerUserId ? 'Close Ticket' : 'Close Ticket (PJ/Admin)')
         .setEmoji('🔒')
@@ -1632,8 +1622,8 @@ function buildPurchaseWelcomeCard(params: {
     title: `🛒 Ticket Purchase • #${ticketCode}`,
     description: `${greeting}\n\n${formatBlock}\n\n${guide}`,
     footer: sellerUserId
-      ? 'Penanggung Jawab produk & Admin dapat menekan ACC Produk atau Close Ticket.'
-      : 'Invoice otomatis masuk ke Riwayat QRIS • Penanggung Jawab produk & Admin dapat menekan ACC Produk atau Close Ticket.',
+      ? 'Penanggung Jawab produk & Admin dapat menekan Close Ticket.'
+      : 'Invoice otomatis masuk ke Riwayat QRIS • Penanggung Jawab produk & Admin dapat menekan Close Ticket.',
     actionRows: rows,
   });
 }
@@ -5991,8 +5981,10 @@ export async function handleSlashCommand(
   if (interaction.commandName === 'qris-nominal') {
     const nominal = interaction.options.getInteger('nominal', true);
     const ticketCode = interaction.options.getString('kode_tiket') ?? undefined;
+    const mode =
+      interaction.options.getString('mode') === 'static_amount' ? 'static_amount' : 'dynamic';
     const proCfg = ensureStoreProConfig(gData);
-    const built = buildDynamicQrisPayload(proCfg.qrisStaticPayload, nominal);
+    const built = buildDynamicQrisPayload(proCfg.qrisStaticPayload, nominal, { mode });
     if (!built.ok) {
       await interaction.reply({
         content: `⚠️ ${built.error}\nAtur payload QRIS statis terlebih dahulu di tab **Toolkit Toko** dashboard.`,
@@ -6009,7 +6001,7 @@ export async function handleSlashCommand(
     });
     const att = createDynamicQrisAttachment(buf, ticketCode);
     await interaction.editReply({
-      content: `💳 QRIS Dinamis siap discan untuk nominal **${formatRupiah(built.amount)}**${ticketCode ? ` (Tiket #${ticketCode})` : ''}.`,
+      content: `💳 QRIS ${built.mode === 'static_amount' ? 'Statis+Nominal' : 'Dinamis'} siap discan untuk nominal **${formatRupiah(built.amount)}**${ticketCode ? ` (Tiket #${ticketCode})` : ''}.`,
       files: [att],
       allowedMentions: { parse: [] },
     });
