@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { PassThrough } from 'node:stream';
+import ffmpegStatic from 'ffmpeg-static';
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
@@ -1703,6 +1705,22 @@ export function buildFfmpegOpusArgs(
   ];
 }
 
+export function resolveFfmpegBinary(): string {
+  const candidates = [process.env.FFMPEG_PATH?.trim(), typeof ffmpegStatic === 'string' ? ffmpegStatic : null];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (fs.existsSync(candidate)) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // Fall through to next candidate
+    }
+  }
+  return 'ffmpeg';
+}
+
 async function spawnVerifiedOpusResource(
   session: GuildMusicSession,
   input:
@@ -1716,7 +1734,8 @@ async function spawnVerifiedOpusResource(
     session.volume
   );
 
-  const ffmpeg = spawn('ffmpeg', args, {
+  const ffmpegBin = resolveFfmpegBinary();
+  const ffmpeg = spawn(ffmpegBin, args, {
     shell: false,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -1730,8 +1749,12 @@ async function spawnVerifiedOpusResource(
 
   ffmpeg.on('error', (err) => {
     if (generation !== undefined && generation !== session.playbackGeneration) return;
-    session.lastError = `FFmpeg gagal dijalankan: ${err.message}`;
-    session.onLog?.('FFmpeg error', err.message);
+    const isMissing = (err as NodeJS.ErrnoException).code === 'ENOENT';
+    const message = isMissing
+      ? `Binary FFmpeg tidak ditemukan di server (${ffmpegBin}). Pastikan ffmpeg-static terpasang dan backend sudah di-Publish ulang.`
+      : `FFmpeg gagal dijalankan: ${err.message}`;
+    session.lastError = message;
+    session.onLog?.('FFmpeg error', message);
   });
 
   ffmpeg.stderr.on('data', (chunk: Buffer) => {

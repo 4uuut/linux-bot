@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -84,6 +85,7 @@ import {
   isShortPreviewTitle,
   markTrackUnplayable,
   parseSpotifyEmbedHtml,
+  resolveFfmpegBinary,
   resolveStartedPlayingChannels,
   scoreTrackCandidate,
 } from '../bot/music.ts';
@@ -5321,6 +5323,46 @@ test('54) Stop spam reminder tiket 20 menit, skip invoice pending & dedup welcom
   });
   assert.equal(welcomeRes.keptId, '1590000000000000200');
   assert.deepEqual(deletedWelcomeIds, ['1590000000000000100']);
+});
+
+test('resolveFfmpegBinary resolves bundled executable and encodes valid Ogg/Opus bytes', async () => {
+  const prevEnv = process.env.FFMPEG_PATH;
+  delete process.env.FFMPEG_PATH;
+  try {
+    const bin = resolveFfmpegBinary();
+    assert.ok(bin.includes('ffmpeg-static'), `Expected ffmpeg-static path, got: ${bin}`);
+    const args = buildFfmpegOpusArgs({ kind: 'test_tone' }, 85);
+    const { exitCode, stdoutBytes, header } = await new Promise<{
+      exitCode: number | null;
+      stdoutBytes: number;
+      header: string;
+    }>((resolve, reject) => {
+      const child = spawn(bin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      const chunks: Buffer[] = [];
+      let total = 0;
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (chunks.length === 0) chunks.push(chunk);
+        total += chunk.length;
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        resolve({
+          exitCode: code,
+          stdoutBytes: total,
+          header: chunks[0]?.subarray(0, 4).toString('ascii') ?? '',
+        });
+      });
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(header, 'OggS');
+    assert.ok(stdoutBytes > 1000, `Expected >1000 Opus bytes, got ${stdoutBytes}`);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.FFMPEG_PATH;
+    } else {
+      process.env.FFMPEG_PATH = prevEnv;
+    }
+  }
 });
 
 
