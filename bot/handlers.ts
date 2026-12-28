@@ -43,6 +43,22 @@ import {
   openClaimTicketChannel,
 } from './ops.ts';
 import {
+  adjustMemberBalance,
+  autoScaffoldStoreChannels,
+  buildDynamicQrisPayload,
+  buildNotifPanelPayload,
+  buildOrderQueueEmbed,
+  buildRestockMessagePayload,
+  buildRobuxTaxEmbed,
+  calculateRobuxTax,
+  computeOrderQueueSnapshot,
+  createDynamicQrisAttachment,
+  ensureMemberWallet,
+  ensureStoreProConfig,
+  renderDynamicQrisCardBuffer,
+  toggleMemberReseller,
+} from './storePro.ts';
+import {
   evaluateAutoModMessage,
   resolveEscalatedPunishment,
 } from './automod.ts';
@@ -5920,6 +5936,232 @@ export async function handleSlashCommand(
       return;
     }
   }
+
+  if (interaction.commandName === 'setup-toko') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat menjalankan /setup-toko.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const createRoles = interaction.options.getBoolean('buat_role_notif') ?? true;
+    const sendPanel = interaction.options.getBoolean('kirim_panel') ?? true;
+    try {
+      const result = await autoScaffoldStoreChannels({ guild, gData, createRoles });
+      let panelNote = '';
+      if (sendPanel && result.bindings.panelChannelId) {
+        const panelCh =
+          guild.channels.cache.get(result.bindings.panelChannelId) ??
+          (await guild.channels.fetch(result.bindings.panelChannelId).catch(() => null));
+        if (panelCh && panelCh.isTextBased() && 'send' in panelCh) {
+          const payload = await buildTicketPanelPayload(client, guild, gData);
+          const sent = await panelCh.send(payload);
+          gData.ticket.panelMessageId = sent.id;
+          panelNote = `\n• Panel Order dikirim ke <#${panelCh.id}>`;
+        }
+      }
+      saveStore(store);
+      ctx.pushLog('system', 'Auto setup channel toko selesai', `${result.created.length} dibuat, ${result.reused.length} dipakai ulang`);
+      await interaction.editReply({
+        content:
+          `✅ Setup channel toko selesai!\n` +
+          `• Dibuat: **${result.created.length}** channel/kategori\n` +
+          `• Sudah ada (dipakai ulang): **${result.reused.length}**\n` +
+          `• Role notif baru: **${result.rolesCreated.length}**${panelNote}`,
+      });
+    } catch (err) {
+      await interaction.editReply({
+        content: `❌ Gagal setup channel toko: ${err instanceof Error ? err.message : 'Pastikan bot memiliki izin Manage Channels & Manage Roles.'}`,
+      });
+    }
+    return;
+  }
+
+  if (interaction.commandName === 'hitung-robux') {
+    const jumlah = interaction.options.getInteger('jumlah', true);
+    const mode = (interaction.options.getString('mode') ?? 'net') === 'gross' ? 'gross' : 'net';
+    const proCfg = ensureStoreProConfig(gData);
+    const result = calculateRobuxTax(jumlah, mode, proCfg.pricePer100Robux);
+    await interaction.reply({
+      embeds: [buildRobuxTaxEmbed(result, store.settings.storeName)],
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'qris-nominal') {
+    const nominal = interaction.options.getInteger('nominal', true);
+    const ticketCode = interaction.options.getString('kode_tiket') ?? undefined;
+    const proCfg = ensureStoreProConfig(gData);
+    const built = buildDynamicQrisPayload(proCfg.qrisStaticPayload, nominal);
+    if (!built.ok) {
+      await interaction.reply({
+        content: `⚠️ ${built.error}\nAtur payload QRIS statis terlebih dahulu di tab **Toolkit Toko** dashboard.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    await interaction.deferReply();
+    const buf = await renderDynamicQrisCardBuffer({
+      payload: built.payload,
+      amount: built.amount,
+      ticketCode,
+      storeName: store.settings.storeName,
+    });
+    const att = createDynamicQrisAttachment(buf, ticketCode);
+    await interaction.editReply({
+      content: `💳 QRIS Dinamis siap discan untuk nominal **${formatRupiah(built.amount)}**${ticketCode ? ` (Tiket #${ticketCode})` : ''}.`,
+      files: [att],
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'antrean') {
+    const storeStatus = ensureStoreStatus(gData);
+    const snap = computeOrderQueueSnapshot(gData);
+    await interaction.reply({
+      embeds: [buildOrderQueueEmbed(guild.name, snap, storeStatus.isOpen)],
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'saldo') {
+    const sub = interaction.options.getSubcommand(true);
+    const proCfg = ensureStoreProConfig(gData);
+    if (sub === 'cek') {
+      const target = interaction.options.getUser('member') ?? interaction.user;
+      if (target.id !== interaction.user.id && !isBotAdmin(member, gData)) {
+        await interaction.reply({ content: 'Hanya Admin yang dapat melihat saldo member lain.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+      const w = ensureMemberWallet(gData, target.id, target.tag);
+      const embed = new EmbedBuilder()
+        .setColor(0x1da1ff)
+        .setTitle(`💰 Saldo Deposit • ${target.username}`)
+        .addFields(
+          { name: 'Saldo Tersedia', value: `**${formatRupiah(w.balance)}**`, inline: true },
+          { name: 'Status Reseller', value: w.isReseller ? `✅ Aktif (-${proCfg.resellerDiscountPercent}%)` : 'Reguler', inline: true },
+          { name: 'Total Deposit', value: formatRupiah(w.totalDeposited), inline: true },
+          { name: 'Total Belanja', value: formatRupiah(w.totalSpent), inline: true }
+        );
+      await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (sub === 'bayar') {
+      const jumlah = interaction.options.getInteger('nominal', true);
+      const note = interaction.options.getString('catatan') ?? 'Pembayaran saldo';
+      const res = adjustMemberBalance({
+        gData,
+        userId: interaction.user.id,
+        tag: interaction.user.tag,
+        delta: -jumlah,
+        type: 'spend',
+        note,
+        actor: interaction.user.tag,
+      });
+      if (!res.ok) {
+        await interaction.reply({ content: `⚠️ ${res.reason}`, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      saveStore(store);
+      ctx.pushLog('payment', `Pembayaran saldo: ${interaction.user.tag}`, `${formatRupiah(jumlah)} · ${note}`);
+      await interaction.reply({
+        content: `✅ Berhasil membayar **${formatRupiah(jumlah)}** dengan saldo deposit (${note}).\nSisa saldo: **${formatRupiah(res.wallet.balance)}**.`,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat mengelola saldo/reseller.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const target = interaction.options.getUser('member', true);
+    if (sub === 'reseller') {
+      const aktif = interaction.options.getBoolean('aktif', true);
+      const w = toggleMemberReseller(gData, target.id, target.tag, aktif);
+      saveStore(store);
+      ctx.pushLog('system', `Status reseller diubah: ${target.tag}`, aktif ? `Aktif (-${proCfg.resellerDiscountPercent}%)` : 'Nonaktif');
+      await interaction.reply({
+        content: `✅ Status reseller <@${target.id}> sekarang **${w.isReseller ? `AKTIF (diskon ${proCfg.resellerDiscountPercent}%)` : 'NONAKTIF'}**.`,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+    const jumlah = interaction.options.getInteger('jumlah', true);
+    const note = interaction.options.getString('catatan') ?? (sub === 'tambah' ? 'Top-up saldo' : 'Penyesuaian saldo');
+    const res = adjustMemberBalance({
+      gData,
+      userId: target.id,
+      tag: target.tag,
+      delta: sub === 'tambah' ? jumlah : -jumlah,
+      type: sub === 'tambah' ? 'deposit' : 'adjust',
+      note,
+      actor: interaction.user.tag,
+    });
+    if (!res.ok) {
+      await interaction.reply({ content: `⚠️ ${res.reason}`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    saveStore(store);
+    ctx.pushLog('payment', `Saldo ${sub}: ${target.tag}`, `${formatRupiah(jumlah)} · ${note}`);
+    await interaction.reply({
+      content: `✅ Saldo <@${target.id}> diperbarui (**${sub === 'tambah' ? '+' : '-'}${formatRupiah(jumlah)}**). Saldo sekarang: **${formatRupiah(res.wallet.balance)}**.`,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'notif-panel') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat mengirim panel notifikasi.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const ch = interaction.options.getChannel('channel') ?? interaction.channel;
+    if (!ch || !('send' in ch)) {
+      await interaction.reply({ content: 'Channel tujuan tidak valid.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await (ch as TextBasedChannel & { send: (p: unknown) => Promise<unknown> }).send(
+      buildNotifPanelPayload(guild.name)
+    );
+    await interaction.reply({ content: `✅ Panel notifikasi restock & promo dikirim ke <#${ch.id}>.`, flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'restock') {
+    if (!isBotAdmin(member, gData)) {
+      await interaction.reply({ content: 'Hanya Admin yang dapat mengirim notif restock.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const proCfg = ensureStoreProConfig(gData);
+    const produk = interaction.options.getString('produk', true);
+    const note = interaction.options.getString('catatan') ?? undefined;
+    const targetChId = interaction.options.getChannel('channel')?.id ?? proCfg.notifyChannelId;
+    const targetCh = targetChId
+      ? guild.channels.cache.get(targetChId) ?? (await guild.channels.fetch(targetChId).catch(() => null))
+      : interaction.channel;
+    if (!targetCh || !('send' in targetCh)) {
+      await interaction.reply({ content: 'Channel notifikasi belum diatur atau tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const payload = buildRestockMessagePayload({
+      storeName: store.settings.storeName,
+      product: produk,
+      note,
+      roleId: proCfg.restockRoleId || undefined,
+    });
+    await (targetCh as TextBasedChannel & { send: (p: unknown) => Promise<unknown> }).send(payload);
+    proCfg.lastRestockAt = Date.now();
+    saveStore(store);
+    ctx.pushLog('system', `Notif restock dikirim: ${produk}`, guild.name);
+    await interaction.reply({ content: `✅ Pengumuman restock **${produk}** dikirim ke <#${targetCh.id}>.`, flags: MessageFlags.Ephemeral });
+    return;
+  }
 }
 
 export async function handleButton(
@@ -5937,6 +6179,44 @@ export async function handleButton(
     rawMember && 'roles' in rawMember && rawMember.roles && 'cache' in (rawMember.roles as unknown as Record<string, unknown>)
       ? rawMember
       : cachedMember ?? rawMember;
+
+  if (interaction.customId === 'storepro:role:restock' || interaction.customId === 'storepro:role:promo') {
+    const proCfg = ensureStoreProConfig(gData);
+    const isRestock = interaction.customId === 'storepro:role:restock';
+    const roleId = isRestock ? proCfg.restockRoleId : proCfg.promoRoleId;
+    const label = isRestock ? 'Notif Restock' : 'Notif Promo';
+    if (!roleId) {
+      await interaction.reply({
+        content: `⚠️ Role **${label}** belum diatur. Jalankan \`/setup-toko\` atau atur di tab **Toolkit Toko** dashboard.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const targetMember =
+      member && 'roles' in member && 'add' in member.roles
+        ? member
+        : await guild.members.fetch(interaction.user.id).catch(() => null);
+    if (!targetMember) {
+      await interaction.reply({ content: 'Data member tidak ditemukan.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const has = targetMember.roles.cache.has(roleId);
+    try {
+      if (has) {
+        await targetMember.roles.remove(roleId, `Linux Store ${label} opt-out`);
+        await interaction.reply({ content: `🔕 Notifikasi **${label}** dimatikan.`, flags: MessageFlags.Ephemeral });
+      } else {
+        await targetMember.roles.add(roleId, `Linux Store ${label} opt-in`);
+        await interaction.reply({ content: `🔔 Notifikasi **${label}** diaktifkan!`, flags: MessageFlags.Ephemeral });
+      }
+    } catch {
+      await interaction.reply({
+        content: `⚠️ Gagal mengubah role **${label}** (cek izin Manage Roles dan posisi role bot).`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    return;
+  }
 
   if (interaction.customId.startsWith('gw_')) {
     const [action, gwId = ''] = interaction.customId.split(':');

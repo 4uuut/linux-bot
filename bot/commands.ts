@@ -768,5 +768,127 @@ export function buildViennaSlashCommands() {
           .setDescription('Batalkan giveaway aktif (khusus Admin)')
           .addStringOption((opt) => opt.setName('id').setDescription('ID giveaway').setRequired(true))
       ),
+
+    new SlashCommandBuilder()
+      .setName('setup-toko')
+      .setDescription('1-klik buat otomatis kategori, channel toko & role notifikasi')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+      .addBooleanOption((opt) =>
+        opt
+          .setName('buat_role_notif')
+          .setDescription('Buat otomatis role @Notif-Restock & @Notif-Promo (default ya)')
+          .setRequired(false)
+      )
+      .addBooleanOption((opt) =>
+        opt
+          .setName('kirim_panel')
+          .setDescription('Sekaligus kirim Panel Order ke #panel-order (default ya)')
+          .setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('hitung-robux')
+      .setDescription('Kalkulator pajak Gamepass Roblox 30% (terima bersih / harga pasang)')
+      .addIntegerOption((opt) =>
+        opt.setName('jumlah').setDescription('Jumlah Robux').setMinValue(1).setMaxValue(10_000_000).setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('mode')
+          .setDescription('Mode perhitungan (default: terima bersih)')
+          .setRequired(false)
+          .addChoices(
+            { name: 'Terima Bersih (hitung harga Gamepass)', value: 'net' },
+            { name: 'Dari Harga Gamepass (hitung diterima bersih)', value: 'gross' }
+          )
+      ),
+
+    new SlashCommandBuilder()
+      .setName('qris-nominal')
+      .setDescription('Buat gambar QRIS dinamis otomatis sesuai nominal tagihan')
+      .addIntegerOption((opt) =>
+        opt.setName('nominal').setDescription('Total Rupiah').setMinValue(1).setMaxValue(100_000_000).setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('kode_tiket').setDescription('Kode tiket opsional').setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('antrean')
+      .setDescription('Lihat status antrean order dan estimasi waktu tunggu real-time'),
+
+    new SlashCommandBuilder()
+      .setName('saldo')
+      .setDescription('Cek saldo deposit member, status reseller, atau kelola saldo (Admin)')
+      .addSubcommand((sub) =>
+        sub
+          .setName('cek')
+          .setDescription('Cek saldo deposit dan diskon reseller')
+          .addUserOption((opt) =>
+            opt.setName('member').setDescription('Member lain (khusus Admin)').setRequired(false)
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('tambah')
+          .setDescription('Tambah saldo deposit member (khusus Admin)')
+          .addUserOption((opt) => opt.setName('member').setDescription('Target member').setRequired(true))
+          .addIntegerOption((opt) =>
+            opt.setName('jumlah').setDescription('Nominal Rupiah').setMinValue(1).setMaxValue(100_000_000).setRequired(true)
+          )
+          .addStringOption((opt) => opt.setName('catatan').setDescription('Catatan deposit').setRequired(false))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('kurang')
+          .setDescription('Kurangi saldo member (khusus Admin)')
+          .addUserOption((opt) => opt.setName('member').setDescription('Target member').setRequired(true))
+          .addIntegerOption((opt) =>
+            opt.setName('jumlah').setDescription('Nominal Rupiah').setMinValue(1).setMaxValue(100_000_000).setRequired(true)
+          )
+          .addStringOption((opt) => opt.setName('catatan').setDescription('Catatan transaksi').setRequired(false))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('reseller')
+          .setDescription('Aktifkan atau nonaktifkan status harga reseller (khusus Admin)')
+          .addUserOption((opt) => opt.setName('member').setDescription('Target member').setRequired(true))
+          .addBooleanOption((opt) => opt.setName('aktif').setDescription('Status reseller').setRequired(true))
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('bayar')
+          .setDescription('Bayar pesanan menggunakan saldo deposit milik sendiri')
+          .addIntegerOption((opt) =>
+            opt.setName('nominal').setDescription('Nominal Rupiah').setMinValue(1).setMaxValue(100_000_000).setRequired(true)
+          )
+          .addStringOption((opt) => opt.setName('catatan').setDescription('Nama produk / kode tiket').setRequired(false))
+      ),
+
+    new SlashCommandBuilder()
+      .setName('notif-panel')
+      .setDescription('Kirim panel tombol pilih role @Notif-Restock & @Notif-Promo (khusus Admin)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel tujuan (default channel saat ini)')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(false)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('restock')
+      .setDescription('Kirim pengumuman restock otomatis ping @Notif-Restock (khusus Admin)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addStringOption((opt) => opt.setName('produk').setDescription('Nama produk yang restock').setRequired(true))
+      .addStringOption((opt) => opt.setName('catatan').setDescription('Info stok / harga spesial').setRequired(false))
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Channel tujuan (opsional)')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(false)
+      ),
   ];
 }

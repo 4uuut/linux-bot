@@ -20,6 +20,20 @@ import {
   renderPurchaseWelcomeMessage,
 } from '../bot/storeSuite.ts';
 import {
+  adjustMemberBalance,
+  applyResellerDiscount,
+  autoScaffoldStoreChannels,
+  buildDynamicQrisPayload,
+  buildNotifPanelPayload,
+  buildRestockMessagePayload,
+  calculateRobuxTax,
+  computeCrc16Ccitt,
+  computeOrderQueueSnapshot,
+  ensureStoreProConfig,
+  renderDynamicQrisCardBuffer,
+  toggleMemberReseller,
+} from '../bot/storePro.ts';
+import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
   buildTicketPanelPayload,
@@ -5437,6 +5451,212 @@ test('56) Panel Order Discord ticket panel renders dropdowns + Cek Promo + Dashb
   assert.match(json, /vienna_ticket_report/);
   assert.match(json, /vienna_ticket_ask/);
 });
+
+test('57. Store Pro toolkit: tax calc, dynamic QRIS, queue ETA, wallet/reseller, notif roles & idempotent scaffold', async () => {
+  // 1) Kalkulator Pajak Robux
+  const net100 = calculateRobuxTax(100, 'net', 20000);
+  assert.equal(net100.gamepassPrice, 143);
+  assert.equal(net100.netReceived, 100);
+  assert.equal(net100.taxAmount, 43);
+  assert.equal(net100.estimatedRupiah, 20000);
+
+  const gross1000 = calculateRobuxTax(1000, 'gross', 20000);
+  assert.equal(gross1000.gamepassPrice, 1000);
+  assert.equal(gross1000.netReceived, 700);
+  assert.equal(gross1000.taxAmount, 300);
+
+  // 2) QRIS Nominal Dinamis + CRC16 + PNG Render
+  const staticBody =
+    '00020101021126590014ID.LINKAJA.WWW01189360091100222334450208123456780303UMI5204541153033605802ID5911LINUX STORE6007JAKARTA6304';
+  const staticPayload = `${staticBody}${computeCrc16Ccitt(staticBody)}`;
+  const dyn = buildDynamicQrisPayload(staticPayload, 25000);
+  assert.equal(dyn.ok, true);
+  if (dyn.ok) {
+    assert.match(dyn.payload, /010212/);
+    assert.match(dyn.payload, /5405250005802ID/);
+    const expectedCrc = computeCrc16Ccitt(dyn.payload.slice(0, -4));
+    assert.equal(dyn.payload.slice(-4), expectedCrc);
+    const pngBuf = await renderDynamicQrisCardBuffer({
+      payload: dyn.payload,
+      amount: dyn.amount,
+      ticketCode: 'ORD-57',
+      storeName: 'Linux Store',
+    });
+    const rendered = await loadImage(pngBuf);
+    assert.equal(rendered.width, 620);
+    assert.equal(rendered.height, 740);
+  }
+  const invalidDyn = buildDynamicQrisPayload('INVALID_QRIS', 10000);
+  assert.equal(invalidDyn.ok, false);
+
+  // 3) Status Antrean Order Real-Time
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, 'guild-pro-57');
+  const proCfg = ensureStoreProConfig(gData);
+  proCfg.avgMinutesPerOrder = 7;
+  gData.activeTickets = [
+    {
+      code: 'ORD-1',
+      channelId: 't-1',
+      type: 'purchase',
+      userId: '111111111111111111',
+      username: 'buyer1',
+      createdAt: Date.now(),
+    },
+    {
+      code: 'ORD-2',
+      channelId: 't-2',
+      type: 'purchase',
+      userId: '222222222222222222',
+      username: 'buyer2',
+      createdAt: Date.now(),
+    },
+    {
+      code: 'ASK-1',
+      channelId: 't-3',
+      type: 'question',
+      userId: '333333333333333333',
+      username: 'asker1',
+      createdAt: Date.now(),
+    },
+  ];
+  gData.invoices = [
+    {
+      id: 'inv-1',
+      ticketCode: 'ORD-1',
+      channelId: 't-1',
+      invoiceMessageId: 'msg-1',
+      reviewMessageId: null,
+      buyerId: '111111111111111111',
+      submittedById: '111111111111111111',
+      product: '100 Robux',
+      amount: 20000,
+      proofUrl: null,
+      status: 'pending',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  ];
+  const queue = computeOrderQueueSnapshot(gData);
+  assert.equal(queue.activeOrderCount, 2);
+  assert.equal(queue.pendingReviewCount, 1);
+  assert.equal(queue.unpaidOrderCount, 1);
+  assert.equal(queue.estimatedWaitMinutes, 14);
+
+  // 4) Saldo Deposit & Harga Reseller
+  const dep = adjustMemberBalance({
+    gData,
+    userId: '111111111111111111',
+    tag: 'buyer1',
+    delta: 50000,
+    type: 'deposit',
+    note: 'Top-up awal',
+    actor: 'admin',
+  });
+  assert.equal(dep.ok, true);
+  const spend = adjustMemberBalance({
+    gData,
+    userId: '111111111111111111',
+    tag: 'buyer1',
+    delta: -15000,
+    type: 'spend',
+    note: 'Order 1',
+    actor: 'system',
+  });
+  assert.equal(spend.ok, true);
+  if (spend.ok) {
+    assert.equal(spend.wallet.balance, 35000);
+    assert.equal(spend.wallet.totalDeposited, 50000);
+    assert.equal(spend.wallet.totalSpent, 15000);
+  }
+  const overdraft = adjustMemberBalance({
+    gData,
+    userId: '111111111111111111',
+    tag: 'buyer1',
+    delta: -99999,
+    type: 'spend',
+    note: 'Melebihi saldo',
+    actor: 'system',
+  });
+  assert.equal(overdraft.ok, false);
+  const resWallet = toggleMemberReseller(gData, '111111111111111111', 'buyer1', true);
+  assert.equal(resWallet.isReseller, true);
+  proCfg.resellerDiscountPercent = 10;
+  const discounted = applyResellerDiscount(50000, proCfg, resWallet.isReseller);
+  assert.equal(discounted.discountAmount, 5000);
+  assert.equal(discounted.finalAmount, 45000);
+
+  // 5) Notif Restock & Flash Sale Role
+  const notifPanel = buildNotifPanelPayload('Linux Store');
+  const panelJson = JSON.stringify(notifPanel.components.map((c) => c.toJSON()));
+  assert.match(panelJson, /storepro:role:restock/);
+  assert.match(panelJson, /storepro:role:promo/);
+  const restockMsg = buildRestockMessagePayload({
+    storeName: 'Linux Store',
+    product: '1000 Robux',
+    note: 'Stok 50k R$',
+    roleId: '999999999999999999',
+  });
+  assert.deepEqual(restockMsg.allowedMentions, { roles: ['999999999999999999'], parse: [] });
+  assert.match(restockMsg.content, /<@&999999999999999999>/);
+  assert.doesNotMatch(restockMsg.content, /@everyone|@here/);
+
+  // 6) Idempotent Auto Buat Channel Toko
+  let idSeq = 1;
+  const chCache = new Map<string, { id: string; name: string; type: number; parentId?: string }>();
+  const roleCache = new Map<string, { id: string; name: string }>();
+  roleCache.set('ev', { id: 'ev', name: '@everyone' });
+  const fakeGuild = {
+    id: 'guild-pro-57',
+    name: 'Linux Store Test',
+    client: { user: { id: '888888888888888888' } },
+    channels: {
+      cache: chCache,
+      async create(opts: { name: string; type: number; parent?: string }) {
+        const ch = {
+          id: `7000000000000000${String(idSeq++).padStart(2, '0')}`,
+          name: opts.name,
+          type: opts.type,
+          parentId: opts.parent,
+        };
+        chCache.set(ch.id, ch);
+        return ch;
+      },
+    },
+    roles: {
+      everyone: { id: 'ev' },
+      cache: roleCache,
+      async create(opts: { name: string }) {
+        const r = {
+          id: `8000000000000000${String(idSeq++).padStart(2, '0')}`,
+          name: opts.name,
+        };
+        roleCache.set(r.id, r);
+        return r;
+      },
+    },
+  };
+
+  const firstRun = await autoScaffoldStoreChannels({
+    guild: fakeGuild as never,
+    gData,
+    createRoles: true,
+  });
+  assert.equal(firstRun.created.length, 12); // 3 categories + 9 channels
+  assert.equal(firstRun.rolesCreated.length, 2); // Notif-Restock + Notif-Promo
+  assert.equal(gData.ticket.panelChannelId, firstRun.bindings.panelChannelId);
+  assert.equal(gData.storePro?.queueChannelId, firstRun.bindings.queueChannelId);
+
+  const secondRun = await autoScaffoldStoreChannels({
+    guild: fakeGuild as never,
+    gData,
+    createRoles: true,
+  });
+  assert.equal(secondRun.created.length, 0);
+  assert.equal(secondRun.rolesCreated.length, 0);
+  assert.equal(secondRun.reused.length, 14);
+});
+
 
 
 

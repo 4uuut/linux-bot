@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import {
   ArrowLeft,
   BarChart3,
+  Calculator,
   ChevronRight,
   Gavel,
   Gift,
@@ -30,6 +31,7 @@ import { PromoRetentionTab } from './components/PromoRetentionTab';
 import { LevelingTab } from './components/LevelingTab';
 import { GiveawayTab } from './components/GiveawayTab';
 import { OpsCenterTab } from './components/OpsCenterTab';
+import { StoreProTab } from './components/StoreProTab';
 import { SettingsTab } from './components/SettingsTab';
 import { VercelBridgeTab } from './components/VercelBridgeTab';
 import { MusicTab } from './components/MusicTab';
@@ -52,6 +54,7 @@ type TabKey =
   | 'leveling'
   | 'giveaway'
   | 'ops'
+  | 'toolkit'
   | 'moderation'
   | 'commands'
   | 'announce'
@@ -114,6 +117,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Pusat Toko & Inviter',
         description: 'Editor template welcome inviter, keamanan, garansi, flash sale, dan backup.',
         icon: ShieldCheck,
+      },
+      {
+        key: 'toolkit',
+        label: 'Toolkit Toko',
+        description: 'Auto buat channel, pajak Robux, QRIS dinamis, antrean, saldo deposit, dan restock.',
+        icon: Calculator,
       },
     ],
   },
@@ -763,6 +772,9 @@ export default function App() {
               )}
               {activeTab === 'ops' && (
                 <OpsCenterTab status={data.status} onRefresh={fetchStatus} />
+              )}
+              {activeTab === 'toolkit' && (
+                <StoreProTab status={data.status} onRefresh={fetchStatus} />
               )}
               {activeTab === 'moderation' && (
                 <ModerationTab

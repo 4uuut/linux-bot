@@ -37,6 +37,7 @@ export type DashboardTabKey =
   | 'leveling'
   | 'giveaway'
   | 'ops'
+  | 'toolkit'
   | 'moderation'
   | 'commands'
   | 'announce'
@@ -52,6 +53,7 @@ export const DASHBOARD_TAB_SLUGS: Record<DashboardTabKey, string> = {
   leveling: 'leveling',
   giveaway: 'giveaway',
   ops: 'ops',
+  toolkit: 'toolkit',
   moderation: 'moderation',
   commands: 'commands',
   announce: 'announce',
@@ -79,6 +81,11 @@ const DASHBOARD_SLUG_ALIASES: Record<string, DashboardTabKey> = {
   ops: 'ops',
   inviter: 'ops',
   growth: 'ops',
+  toolkit: 'toolkit',
+  storepro: 'toolkit',
+  qris: 'toolkit',
+  saldo: 'toolkit',
+  antrean: 'toolkit',
   moderation: 'moderation',
   moderasi: 'moderation',
   automod: 'moderation',

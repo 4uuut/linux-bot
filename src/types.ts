@@ -311,6 +311,7 @@ export interface GuildViennaData {
   reminderConfig?: ReminderConfig;
   warrantyConfig?: WarrantyConfig;
   flashSales?: FlashSaleItem[];
+  storePro?: StoreProConfig;
 }
 
 export interface BlacklistEntry {
@@ -771,4 +772,51 @@ export interface DashboardPayload {
   structureSnapshots?: Record<string, GuildStructureSnapshot>;
   bridgeStatus?: VercelBridgeStatus;
   sharedProducts?: SharedProduct[];
+}
+
+export interface MemberWallet {
+  userId: string;
+  tag: string;
+  balance: number;
+  totalDeposited: number;
+  totalSpent: number;
+  isReseller: boolean;
+  updatedAt: number;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  userId: string;
+  tag: string;
+  type: 'deposit' | 'spend' | 'refund' | 'adjust';
+  amount: number;
+  balanceAfter: number;
+  note: string;
+  actor: string;
+  createdAt: number;
+}
+
+export interface StoreProConfig {
+  qrisStaticPayload: string;
+  pricePer100Robux: number;
+  avgMinutesPerOrder: number;
+  queueChannelId: string;
+  queueMessageId: string;
+  restockRoleId: string;
+  promoRoleId: string;
+  notifyChannelId: string;
+  resellerDiscountPercent: number;
+  lastRestockAt: number | null;
+  balances: Record<string, MemberWallet>;
+  ledger: WalletLedgerEntry[];
+}
+
+export interface OrderQueueSnapshot {
+  activeOrderCount: number;
+  pendingReviewCount: number;
+  unpaidOrderCount: number;
+  totalInQueue: number;
+  avgMinutesPerOrder: number;
+  estimatedWaitMinutes: number;
+  updatedAt: number;
 }

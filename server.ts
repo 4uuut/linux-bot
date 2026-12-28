@@ -120,6 +120,19 @@ import {
 } from './bot/music.ts';
 import { ensureMusicSourceApplicationEmojis } from './bot/musicIcons.ts';
 import {
+  adjustMemberBalance,
+  autoScaffoldStoreChannels,
+  buildDynamicQrisPayload,
+  buildNotifPanelPayload,
+  buildOrderQueueEmbed,
+  buildRestockMessagePayload,
+  calculateRobuxTax,
+  computeOrderQueueSnapshot,
+  ensureStoreProConfig,
+  renderDynamicQrisCardBuffer,
+  toggleMemberReseller,
+} from './bot/storePro.ts';
+import {
   DEFAULT_APPLICATION_ID,
   DEFAULT_GUILD_ID,
   applySharedProductToGuild,
@@ -5095,6 +5108,436 @@ app.post('/api/bot/music/control', async (req: Request, res: Response) => {
     ...result,
     snapshot: buildEnrichedMusicSnapshot(guildId),
   });
+});
+
+/* ===================================
+ * STORE PRO TOOLKIT API (6 FITUR BARU)
+ * =================================== */
+function serializeStoreProPayload(guildId: string) {
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const queue = computeOrderQueueSnapshot(gData);
+  const isOpen = ensureStoreStatus(gData).isOpen;
+  const wallets = Object.values(cfg.balances ?? {}).sort((a, b) => b.balance - a.balance);
+  return {
+    guildId,
+    isOpen,
+    config: {
+      qrisStaticPayload: cfg.qrisStaticPayload,
+      pricePer100Robux: cfg.pricePer100Robux,
+      avgMinutesPerOrder: cfg.avgMinutesPerOrder,
+      queueChannelId: cfg.queueChannelId,
+      queueMessageId: cfg.queueMessageId,
+      restockRoleId: cfg.restockRoleId,
+      promoRoleId: cfg.promoRoleId,
+      notifyChannelId: cfg.notifyChannelId,
+      resellerDiscountPercent: cfg.resellerDiscountPercent,
+      lastRestockAt: cfg.lastRestockAt,
+    },
+    wallets,
+    ledger: (cfg.ledger ?? []).slice(0, 60),
+    queue,
+  };
+}
+
+app.get('/api/bot/store-pro', (req: Request, res: Response) => {
+  const guildId = resolveStoreGuildId(req.query.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  res.json(serializeStoreProPayload(guildId));
+});
+
+app.post('/api/bot/store-pro/settings', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+
+  if (typeof body.qrisStaticPayload === 'string') {
+    cfg.qrisStaticPayload = body.qrisStaticPayload.trim().replace(/[\r\n]+/g, '');
+  }
+  if (body.pricePer100Robux !== undefined) {
+    const num = Math.floor(Number(body.pricePer100Robux));
+    if (Number.isFinite(num) && num >= 100 && num <= 10_000_000) {
+      cfg.pricePer100Robux = num;
+    }
+  }
+  if (body.avgMinutesPerOrder !== undefined) {
+    const num = Math.floor(Number(body.avgMinutesPerOrder));
+    if (Number.isFinite(num) && num >= 1 && num <= 60) {
+      cfg.avgMinutesPerOrder = num;
+    }
+  }
+  if (body.resellerDiscountPercent !== undefined) {
+    const num = Math.floor(Number(body.resellerDiscountPercent));
+    if (Number.isFinite(num) && num >= 0 && num <= 50) {
+      cfg.resellerDiscountPercent = num;
+    }
+  }
+
+  for (const field of ['queueChannelId', 'notifyChannelId', 'restockRoleId', 'promoRoleId'] as const) {
+    if (body[field] !== undefined) {
+      const checked = isSnowflakeOrEmpty(body[field]);
+      if (checked === null) {
+        res.status(400).json({ error: `ID tidak valid pada field ${field}.` });
+        return;
+      }
+      cfg[field] = checked;
+    }
+  }
+
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', 'Pengaturan Toolkit Toko diperbarui', guildId);
+  res.json({ ok: true, ...serializeStoreProPayload(guildId) });
+});
+
+app.post('/api/bot/store-pro/scaffold', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const createRoles = body.createRoles !== false;
+  const sendPanel = Boolean(body.sendPanel);
+
+  try {
+    const result = await autoScaffoldStoreChannels({ guild, gData, createRoles });
+    let panelSent = false;
+    if (sendPanel && result.bindings.panelChannelId) {
+      const panelChannel = guild.channels.cache.get(result.bindings.panelChannelId);
+      if (panelChannel && panelChannel.type === ChannelType.GuildText) {
+        const panelPayload = await buildTicketPanelPayload(client, guild, gData);
+        const sent = await panelChannel.send(panelPayload);
+        gData.ticket.panelMessageId = sent.id;
+        panelSent = true;
+      }
+    }
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog(
+      'system',
+      `Auto-setup channel toko selesai (${guild.name})`,
+      `Dibuat: ${result.created.length} | Dipakai ulang: ${result.reused.length} | Role baru: ${result.rolesCreated.length}`
+    );
+    res.json({ ok: true, result, panelSent, ...serializeStoreProPayload(guildId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal membuat channel toko.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/store-pro/tax', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  const gData = guildId ? ensureGuildData(store, guildId) : null;
+  const cfg = gData ? ensureStoreProConfig(gData) : null;
+  const amount = Math.floor(Number(body.amount));
+  if (!Number.isFinite(amount) || amount < 1 || amount > 10_000_000) {
+    res.status(400).json({ error: 'Jumlah Robux harus antara 1 sampai 10.000.000.' });
+    return;
+  }
+  const mode = body.mode === 'gross' ? 'gross' : 'net';
+  const unitPrice =
+    body.pricePer100Robux !== undefined
+      ? Math.max(0, Math.floor(Number(body.pricePer100Robux)))
+      : cfg?.pricePer100Robux ?? 20000;
+  res.json({ ok: true, result: calculateRobuxTax(amount, mode, unitPrice) });
+});
+
+app.post('/api/bot/store-pro/qris', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const rawStatic =
+    typeof body.qrisStaticPayload === 'string' && body.qrisStaticPayload.trim()
+      ? body.qrisStaticPayload.trim()
+      : cfg.qrisStaticPayload;
+  const amount = Math.floor(Number(body.amount));
+  const ticketCode = typeof body.ticketCode === 'string' ? body.ticketCode.trim().slice(0, 20) : undefined;
+
+  const built = buildDynamicQrisPayload(rawStatic, amount);
+  if (!built.ok) {
+    res.status(400).json({ error: built.error });
+    return;
+  }
+
+  try {
+    const buffer = await renderDynamicQrisCardBuffer({
+      payload: built.payload,
+      amount: built.amount,
+      ticketCode,
+      storeName: store.settings.storeName || 'Linux Store',
+    });
+    res.json({
+      ok: true,
+      payload: built.payload,
+      amount: built.amount,
+      imageDataUrl: `data:image/png;base64,${buffer.toString('base64')}`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal membuat gambar QRIS dinamis.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/store-pro/queue/post', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const rawChannelId = typeof body.channelId === 'string' ? body.channelId : cfg.queueChannelId;
+  const channelId = isSnowflakeOrEmpty(rawChannelId);
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih channel #status-antrean terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || channel.type !== ChannelType.GuildText) {
+    res.status(400).json({ error: 'Channel antrean bukan text channel yang valid.' });
+    return;
+  }
+
+  const snapshot = computeOrderQueueSnapshot(gData);
+  const isOpen = ensureStoreStatus(gData).isOpen;
+  const embed = buildOrderQueueEmbed(guild.name, snapshot, isOpen);
+
+  try {
+    let messageId = cfg.queueMessageId;
+    let updatedExisting = false;
+    if (messageId && channelId === cfg.queueChannelId) {
+      const existingMsg = await channel.messages.fetch(messageId).catch(() => null);
+      if (existingMsg) {
+        await existingMsg.edit({ embeds: [embed] });
+        updatedExisting = true;
+      }
+    }
+    if (!updatedExisting) {
+      const sent = await channel.send({ embeds: [embed] });
+      messageId = sent.id;
+    }
+    cfg.queueChannelId = channelId;
+    cfg.queueMessageId = messageId;
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog('system', `Status antrean dikirim ke #${channel.name}`, `${snapshot.activeOrderCount} order aktif`);
+    res.json({ ok: true, updatedExisting, messageId, ...serializeStoreProPayload(guildId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim status antrean.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/store-pro/balance', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const userId = isSnowflakeOrEmpty(body.userId);
+  if (!userId) {
+    res.status(400).json({ error: 'User ID Discord tidak valid (17–22 digit angka).' });
+    return;
+  }
+  const amount = Math.floor(Number(body.amount));
+  if (!Number.isFinite(amount) || amount < 1 || amount > 100_000_000) {
+    res.status(400).json({ error: 'Nominal harus antara Rp 1 sampai Rp 100.000.000.' });
+    return;
+  }
+  const action = String(body.action ?? 'deposit');
+  const tag = typeof body.tag === 'string' && body.tag.trim() ? body.tag.trim().slice(0, 64) : userId;
+  const note = typeof body.note === 'string' ? body.note.trim() : 'Dashboard admin';
+
+  let type: 'deposit' | 'spend' | 'refund' | 'adjust' = 'deposit';
+  let delta = amount;
+  if (action === 'spend' || action === 'deduct') {
+    type = 'spend';
+    delta = -amount;
+  } else if (action === 'refund') {
+    type = 'refund';
+    delta = amount;
+  } else if (action === 'adjust_minus') {
+    type = 'adjust';
+    delta = -amount;
+  } else if (action === 'adjust_plus') {
+    type = 'adjust';
+    delta = amount;
+  }
+
+  const gData = ensureGuildData(store, guildId);
+  const resAdjust = adjustMemberBalance({
+    gData,
+    userId,
+    tag,
+    delta,
+    type,
+    note,
+    actor: 'Dashboard',
+  });
+  if (!resAdjust.ok) {
+    res.status(400).json({ error: resAdjust.reason });
+    return;
+  }
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('payment', `Saldo ${resAdjust.wallet.tag} (${type})`, `${delta > 0 ? '+' : ''}Rp ${delta.toLocaleString('id-ID')}`);
+  res.json({ ok: true, wallet: resAdjust.wallet, entry: resAdjust.entry, ...serializeStoreProPayload(guildId) });
+});
+
+app.post('/api/bot/store-pro/reseller', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const userId = isSnowflakeOrEmpty(body.userId);
+  if (!userId) {
+    res.status(400).json({ error: 'User ID Discord tidak valid.' });
+    return;
+  }
+  const tag = typeof body.tag === 'string' && body.tag.trim() ? body.tag.trim().slice(0, 64) : userId;
+  const isReseller = Boolean(body.isReseller);
+  const gData = ensureGuildData(store, guildId);
+  const wallet = toggleMemberReseller(gData, userId, tag, isReseller);
+  saveStore(store);
+  triggerAutoPushIfEnabled();
+  pushLog('system', `Status Reseller ${wallet.tag}: ${isReseller ? 'AKTIF' : 'NONAKTIF'}`, guildId);
+  res.json({ ok: true, wallet, ...serializeStoreProPayload(guildId) });
+});
+
+app.post('/api/bot/store-pro/notif-panel', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const rawChannelId = typeof body.channelId === 'string' ? body.channelId : cfg.notifyChannelId;
+  const channelId = isSnowflakeOrEmpty(rawChannelId);
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih channel notifikasi terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || channel.type !== ChannelType.GuildText) {
+    res.status(400).json({ error: 'Channel notifikasi bukan text channel yang valid.' });
+    return;
+  }
+  try {
+    const sent = await channel.send(buildNotifPanelPayload(guild.name));
+    cfg.notifyChannelId = channelId;
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog('system', `Panel Notif Restock/Promo dikirim ke #${channel.name}`, sent.id);
+    res.json({ ok: true, messageId: sent.id, ...serializeStoreProPayload(guildId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim panel notifikasi.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/bot/store-pro/restock', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  if (!client || botState !== 'online') {
+    res.status(503).json({ error: 'Bot Discord belum online.' });
+    return;
+  }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: 'Server Discord tidak ditemukan.' });
+    return;
+  }
+  const product = typeof body.product === 'string' ? body.product.trim().slice(0, 120) : '';
+  if (!product) {
+    res.status(400).json({ error: 'Nama produk restock wajib diisi.' });
+    return;
+  }
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 400) : '';
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const rawChannelId = typeof body.channelId === 'string' ? body.channelId : cfg.notifyChannelId;
+  const channelId = isSnowflakeOrEmpty(rawChannelId);
+  if (!channelId) {
+    res.status(400).json({ error: 'Pilih channel notifikasi restock terlebih dahulu.' });
+    return;
+  }
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel || channel.type !== ChannelType.GuildText) {
+    res.status(400).json({ error: 'Channel notifikasi bukan text channel yang valid.' });
+    return;
+  }
+  try {
+    const sent = await channel.send(
+      buildRestockMessagePayload({
+        storeName: store.settings.storeName || guild.name,
+        product,
+        note,
+        roleId: cfg.restockRoleId || undefined,
+      })
+    );
+    cfg.notifyChannelId = channelId;
+    cfg.lastRestockAt = Date.now();
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog('system', `Restock dikirim: ${product}`, `#${channel.name}`);
+    res.json({ ok: true, messageId: sent.id, ...serializeStoreProPayload(guildId) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim pengumuman restock.';
+    res.status(500).json({ error: msg });
+  }
 });
 
 let selfPingTimer: ReturnType<typeof setInterval> | null = null;

@@ -16,6 +16,7 @@ import {
 } from './storeSuite.ts';
 import { createDefaultPromoConfig } from './promo.ts';
 import { createDefaultLevelingConfig } from './leveling.ts';
+import { createDefaultStoreProConfig } from './storePro.ts';
 import type {
   BackupConfig,
   ReminderConfig,
@@ -463,6 +464,15 @@ export function ensureGuildData(store: PersistedStore, guildId: string): GuildVi
     levelProfiles: existing.levelProfiles ?? {},
     levelLogs: Array.isArray(existing.levelLogs) ? existing.levelLogs : [],
     giveaways: Array.isArray(existing.giveaways) ? existing.giveaways : [],
+    storePro: {
+      ...createDefaultStoreProConfig(),
+      ...(existing.storePro ?? {}),
+      balances:
+        existing.storePro?.balances && typeof existing.storePro.balances === 'object'
+          ? existing.storePro.balances
+          : {},
+      ledger: Array.isArray(existing.storePro?.ledger) ? existing.storePro.ledger : [],
+    },
   };
   store.guilds[guildId] = merged;
   return merged;
