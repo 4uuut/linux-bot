@@ -2528,8 +2528,6 @@ export async function buildTicketPanelPayload(
     actionRows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(promoSelect));
   }
 
-  const dashboardUrl = resolveDashboardStoreUrl(options?.dashboardUrl);
-
   const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('vienna_ticket_buy')
@@ -2550,11 +2548,7 @@ export async function buildTicketPanelPayload(
       .setCustomId('vienna_ticket_ask')
       .setEmoji('❓')
       .setLabel('Ask')
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder()
-      .setLabel('Atur di Dashboard →')
-      .setStyle(ButtonStyle.Link)
-      .setURL(dashboardUrl)
+      .setStyle(ButtonStyle.Secondary)
   );
   actionRows.push(buttonRow);
 

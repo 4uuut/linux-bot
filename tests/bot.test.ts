@@ -5114,7 +5114,7 @@ test('52) Inviter gaya baru, Anti-Alt & Blacklist, Flash Sale otomatis, Analitik
   assert.equal(deleteStoreBackup(bk.name), true);
 });
 
-test('53) Hapus DM transkrip tiket & kirim DM notifikasi pembelian baru ke penjual/admin', async () => {
+test('53) Nonaktifkan DM transkrip tiket & tetap kirim DM notifikasi pembelian baru ke penjual/admin', async () => {
   const { notifySellerNewOrderDm } = await import('../bot/handlers.ts');
   const dmSent: Array<{ to: string; payload: Record<string, unknown> }> = [];
   const fakeClient = {
@@ -5433,8 +5433,7 @@ test('56) Panel Order Discord ticket panel renders dropdowns + Cek Promo + Dashb
   assert.match(json, /Buka Tiket Order/);
   assert.match(json, /vienna_panel_check_promo/);
   assert.match(json, /Cek Promo/);
-  assert.match(json, /Atur di Dashboard →/);
-  assert.match(json, /https:\/\/linux-store\.vercel\.app\/dashboard\/store/);
+  assert.doesNotMatch(json, /Atur di Dashboard/);
   assert.match(json, /vienna_ticket_report/);
   assert.match(json, /vienna_ticket_ask/);
 });
