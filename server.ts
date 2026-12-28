@@ -128,7 +128,9 @@ import {
   buildRestockMessagePayload,
   calculateRobuxTax,
   computeOrderQueueSnapshot,
+  decodeQrisPayloadFromImageBuffer,
   ensureStoreProConfig,
+  parseQrisMetadata,
   renderDynamicQrisCardBuffer,
   toggleMemberReseller,
 } from './bot/storePro.ts';
@@ -5134,6 +5136,7 @@ function serializeStoreProPayload(guildId: string) {
       resellerDiscountPercent: cfg.resellerDiscountPercent,
       lastRestockAt: cfg.lastRestockAt,
     },
+    qrisMetadata: cfg.qrisStaticPayload ? parseQrisMetadata(cfg.qrisStaticPayload) : null,
     wallets,
     ledger: (cfg.ledger ?? []).slice(0, 60),
     queue,
@@ -5301,6 +5304,100 @@ app.post('/api/bot/store-pro/qris', async (req: Request, res: Response) => {
     const msg = err instanceof Error ? err.message : 'Gagal membuat gambar QRIS dinamis.';
     res.status(500).json({ error: msg });
   }
+});
+
+app.post('/api/bot/store-pro/qris/decode', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const guildId = resolveStoreGuildId(body.guildId);
+  if (!guildId) {
+    res.status(400).json({ error: 'Guild ID tidak ditemukan.' });
+    return;
+  }
+  const gData = ensureGuildData(store, guildId);
+  const cfg = ensureStoreProConfig(gData);
+  const autoSave = body.autoSave !== false;
+
+  let imageBuffer: Buffer | null = null;
+  if (typeof body.imageDataUrl === 'string' && body.imageDataUrl.trim()) {
+    const match = body.imageDataUrl.trim().match(/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) {
+      res.status(400).json({ error: 'Format data gambar tidak valid (gunakan PNG, JPG, atau WEBP).' });
+      return;
+    }
+    const decodedBuf = Buffer.from(match[1], 'base64');
+    if (decodedBuf.length > 6 * 1024 * 1024) {
+      res.status(400).json({ error: 'Ukuran gambar QRIS maksimal 6 MB.' });
+      return;
+    }
+    imageBuffer = decodedBuf;
+  } else if (body.fromGuildQris) {
+    const qrisUrl = (gData.qrisImageUrl ?? '').trim();
+    if (isLocalUploadedAssetPath(qrisUrl)) {
+      const fileName = path.basename(qrisUrl);
+      const uploadsDir = getUploadedAssetsDir();
+      const resolved = path.resolve(uploadsDir, fileName);
+      if (resolved.startsWith(uploadsDir + path.sep) && fs.existsSync(resolved)) {
+        imageBuffer = fs.readFileSync(resolved);
+      }
+    } else if (isSafeHttpsUrl(qrisUrl)) {
+      try {
+        const fetched = await fetch(qrisUrl, { signal: AbortSignal.timeout(8000) });
+        if (fetched.ok) {
+          const ab = await fetched.arrayBuffer();
+          if (ab.byteLength <= 6 * 1024 * 1024) {
+            imageBuffer = Buffer.from(ab);
+          }
+        }
+      } catch {
+        // Fallback to cached configured QRIS image below
+      }
+    }
+    if (!imageBuffer) {
+      const configuredDir = path.resolve(getImageCacheDir(), 'configured');
+      if (fs.existsSync(configuredDir)) {
+        const prefix = `qris-${guildId}-`;
+        const hit = fs.readdirSync(configuredDir).find((f) => f.startsWith(prefix));
+        if (hit) {
+          const resolved = path.resolve(configuredDir, hit);
+          if (resolved.startsWith(configuredDir + path.sep)) {
+            imageBuffer = fs.readFileSync(resolved);
+          }
+        }
+      }
+    }
+    if (!imageBuffer) {
+      res.status(404).json({ error: 'Gambar QRIS toko belum tersedia atau gagal diunduh.' });
+      return;
+    }
+  } else {
+    res.status(400).json({ error: 'Unggah gambar QRIS atau pilih sumber gambar QRIS toko.' });
+    return;
+  }
+
+  const decoded = await decodeQrisPayloadFromImageBuffer(imageBuffer);
+  if (!decoded.ok) {
+    res.status(400).json({ error: decoded.error });
+    return;
+  }
+
+  if (autoSave) {
+    cfg.qrisStaticPayload = decoded.payload;
+    saveStore(store);
+    triggerAutoPushIfEnabled();
+    pushLog(
+      'system',
+      `Payload QRIS statis dibaca otomatis (${decoded.metadata.merchantName || 'Merchant'})`,
+      decoded.metadata.nmid ? `NMID: ${decoded.metadata.nmid}` : guildId
+    );
+  }
+
+  res.json({
+    ok: true,
+    payload: decoded.payload,
+    metadata: decoded.metadata,
+    saved: autoSave,
+    ...serializeStoreProPayload(guildId),
+  });
 });
 
 app.post('/api/bot/store-pro/queue/post', async (req: Request, res: Response) => {

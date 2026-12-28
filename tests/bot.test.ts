@@ -29,7 +29,9 @@ import {
   calculateRobuxTax,
   computeCrc16Ccitt,
   computeOrderQueueSnapshot,
+  decodeQrisPayloadFromImageBuffer,
   ensureStoreProConfig,
+  parseQrisMetadata,
   renderDynamicQrisCardBuffer,
   toggleMemberReseller,
 } from '../bot/storePro.ts';
@@ -5485,6 +5487,16 @@ test('57. Store Pro toolkit: tax calc, dynamic QRIS, queue ETA, wallet/reseller,
     const rendered = await loadImage(pngBuf);
     assert.equal(rendered.width, 620);
     assert.equal(rendered.height, 740);
+    const decodedBack = await decodeQrisPayloadFromImageBuffer(pngBuf);
+    assert.equal(decodedBack.ok, true);
+    if (decodedBack.ok) {
+      assert.equal(decodedBack.payload, dyn.payload);
+      assert.equal(decodedBack.metadata.merchantName, 'LINUX STORE');
+      assert.equal(decodedBack.metadata.isDynamic, true);
+      assert.equal(decodedBack.metadata.crcValid, true);
+    }
+    const parsedMeta = parseQrisMetadata(dyn.payload);
+    assert.equal(parsedMeta?.merchantCity, 'JAKARTA');
   }
   const invalidDyn = buildDynamicQrisPayload('INVALID_QRIS', 10000);
   assert.equal(invalidDyn.ok, false);

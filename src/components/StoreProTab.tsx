@@ -12,6 +12,7 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Upload,
   Wallet,
 } from 'lucide-react';
 import type {
@@ -34,10 +35,20 @@ interface StoreProConfigView {
   lastRestockAt: number | null;
 }
 
+interface QrisMetadataView {
+  merchantName: string;
+  merchantCity: string;
+  nmid: string;
+  acquirer: string;
+  isDynamic: boolean;
+  crcValid: boolean;
+}
+
 interface StoreProResponse {
   guildId: string;
   isOpen: boolean;
   config: StoreProConfigView;
+  qrisMetadata?: QrisMetadataView | null;
   wallets: MemberWallet[];
   ledger: WalletLedgerEntry[];
   queue: OrderQueueSnapshot;
@@ -116,6 +127,7 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
   const [qrisPreviewUrl, setQrisPreviewUrl] = useState('');
   const [qrisDynamicPayload, setQrisDynamicPayload] = useState('');
   const [generatingQris, setGeneratingQris] = useState(false);
+  const [decodingQris, setDecodingQris] = useState(false);
 
   // 4) Queue post
   const [postingQueue, setPostingQueue] = useState(false);
@@ -317,6 +329,44 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
     } finally {
       setGeneratingQris(false);
     }
+  };
+
+  const handleDecodeQris = async (source: { fromGuildQris?: boolean; imageDataUrl?: string }) => {
+    if (!guildId) return;
+    setDecodingQris(true);
+    try {
+      const res = await fetch('/api/bot/store-pro/qris/decode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ guildId, autoSave: true, ...source }),
+      });
+      const body = (await res.json()) as StoreProResponse & {
+        metadata?: QrisMetadataView;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(body.error || 'Gagal membaca gambar QRIS.');
+      applyPayload(body);
+      const info = body.metadata;
+      showToast(
+        'ok',
+        `QRIS terbaca & tersimpan otomatis${info?.merchantName ? ` (${info.merchantName}` : ''}${info?.nmid ? ` · NMID ${info.nmid})` : info?.merchantName ? ')' : ''}.`
+      );
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : 'Gagal membaca gambar QRIS.');
+    } finally {
+      setDecodingQris(false);
+    }
+  };
+
+  const handleQrisFileChange = (file: File | undefined) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        void handleDecodeQris({ imageDataUrl: reader.result });
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handlePostQueue = async () => {
@@ -750,9 +800,36 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
         <div className="grid gap-5 lg:grid-cols-[1fr_280px]">
           <div className="space-y-3">
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                Payload QRIS Statis (EMVCo String)
-              </label>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-medium text-slate-400">
+                  Payload QRIS Statis (EMVCo String)
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDecodeQris({ fromGuildQris: true })}
+                    disabled={decodingQris}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+                  >
+                    <QrCode className="h-3 w-3" />
+                    {decodingQris ? 'Membaca...' : 'Baca dari Gambar QRIS Toko'}
+                  </button>
+                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-600 bg-slate-800/80 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700">
+                    <Upload className="h-3 w-3" />
+                    Upload Gambar QRIS
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      disabled={decodingQris}
+                      onChange={(e) => {
+                        handleQrisFileChange(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
               <textarea
                 rows={3}
                 value={qrisStaticPayload}
@@ -760,6 +837,22 @@ export function StoreProTab({ status, onRefresh }: StoreProTabProps) {
                 placeholder="00020101021126..."
                 className="w-full rounded-xl border border-slate-700 bg-[#040B18] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
               />
+              {data?.qrisMetadata && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                  <span>
+                    <strong>Merchant:</strong> {data.qrisMetadata.merchantName || '-'}
+                  </span>
+                  <span>
+                    <strong>Kota:</strong> {data.qrisMetadata.merchantCity || '-'}
+                  </span>
+                  <span>
+                    <strong>NMID:</strong> {data.qrisMetadata.nmid || '-'}
+                  </span>
+                  <span>
+                    <strong>Acquirer:</strong> {data.qrisMetadata.acquirer || '-'}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
               <div>

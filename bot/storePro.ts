@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
+import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas';
 import {
   ActionRowBuilder,
   AttachmentBuilder,
@@ -10,6 +10,7 @@ import {
   PermissionFlagsBits,
 } from 'discord.js';
 import type { Guild } from 'discord.js';
+import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import { formatRupiah } from './utils.ts';
 import type {
@@ -228,6 +229,103 @@ export function buildDynamicQrisPayload(
     '6304';
   const crc = computeCrc16Ccitt(body);
   return { ok: true, payload: `${body}${crc}`, amount: safeAmount };
+}
+
+export interface QrisMetadata {
+  merchantName: string;
+  merchantCity: string;
+  nmid: string;
+  acquirer: string;
+  isDynamic: boolean;
+  crcValid: boolean;
+}
+
+export function parseQrisMetadata(rawPayload: string): QrisMetadata | null {
+  const cleaned = (rawPayload ?? '').trim().replace(/[\r\n]+/g, '');
+  if (!cleaned || cleaned.length < 32 || !cleaned.startsWith('000201')) return null;
+  const tlv = parseEmvTlv(cleaned);
+  if (!tlv || tlv.length < 3) return null;
+
+  let merchantName = '';
+  let merchantCity = '';
+  let nmid = '';
+  let acquirer = '';
+  let isDynamic = false;
+
+  for (const item of tlv) {
+    if (item.tag === '01') isDynamic = item.value === '12';
+    if (item.tag === '59') merchantName = item.value;
+    if (item.tag === '60') merchantCity = item.value;
+    if (item.tag === '26' && !acquirer) {
+      const sub = parseEmvTlv(item.value);
+      const gui = sub?.find((s) => s.tag === '00')?.value;
+      if (gui) acquirer = gui;
+    }
+    if (item.tag === '51') {
+      const sub = parseEmvTlv(item.value);
+      const nmidVal = sub?.find((s) => s.tag === '02')?.value;
+      if (nmidVal) nmid = nmidVal;
+    }
+  }
+
+  const crcEntry = tlv.find((item) => item.tag === '63');
+  const crcValid =
+    Boolean(crcEntry) &&
+    cleaned.slice(-4).toUpperCase() === computeCrc16Ccitt(cleaned.slice(0, -4));
+
+  return { merchantName, merchantCity, nmid, acquirer, isDynamic, crcValid };
+}
+
+export async function decodeQrisPayloadFromImageBuffer(
+  imageBuffer: Buffer
+): Promise<
+  { ok: true; payload: string; metadata: QrisMetadata } | { ok: false; error: string }
+> {
+  if (!imageBuffer || imageBuffer.length === 0) {
+    return { ok: false, error: 'File gambar QRIS kosong.' };
+  }
+  let img;
+  try {
+    img = await loadImage(imageBuffer);
+  } catch {
+    return { ok: false, error: 'Format gambar tidak dapat dibaca (gunakan PNG, JPG, atau WEBP).' };
+  }
+
+  // Try full resolution first, then slightly scaled copy if the QR is huge/noisy
+  const attempts = [1, 0.75, 0.5];
+  for (const scale of attempts) {
+    const w = Math.max(120, Math.round(img.width * scale));
+    const h = Math.max(120, Math.round(img.height * scale));
+    const canvas = createCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    const pixels = ctx.getImageData(0, 0, w, h);
+    const decoded = jsQR(pixels.data, pixels.width, pixels.height, {
+      inversionAttempts: 'attemptBoth',
+    });
+    if (decoded?.data) {
+      const raw = decoded.data.trim().replace(/[\r\n]+/g, '');
+      const metadata = parseQrisMetadata(raw);
+      if (!metadata) {
+        return {
+          ok: false,
+          error: 'QR terdeteksi, tetapi bukan format QRIS EMVCo yang valid (tidak diawali 000201).',
+        };
+      }
+      if (!metadata.crcValid) {
+        return {
+          ok: false,
+          error: 'Checksum CRC16 QRIS tidak valid. Pastikan gambar QRIS jelas dan tidak terpotong.',
+        };
+      }
+      return { ok: true, payload: raw, metadata };
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'Tidak menemukan kode QR yang jelas di dalam gambar. Pastikan foto QRIS fokus dan tidak buram.',
+  };
 }
 
 function resolveCanvasFont(): string {
