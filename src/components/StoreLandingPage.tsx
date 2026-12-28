@@ -1,4 +1,4 @@
-import { useState, type ComponentType } from 'react';
+import { useState, type ComponentType, type MouseEvent } from 'react';
 import {
   ArrowRight,
   ArrowUp,
@@ -42,6 +42,82 @@ export type DashboardTabKey =
   | 'announce'
   | 'vercel'
   | 'settings';
+
+export const DASHBOARD_TAB_SLUGS: Record<DashboardTabKey, string> = {
+  overview: '',
+  music: 'music',
+  store: 'store',
+  reports: 'reports',
+  promo: 'promo',
+  leveling: 'leveling',
+  giveaway: 'giveaway',
+  ops: 'ops',
+  moderation: 'moderation',
+  commands: 'commands',
+  announce: 'announce',
+  vercel: 'vercel',
+  settings: 'settings',
+};
+
+const DASHBOARD_SLUG_ALIASES: Record<string, DashboardTabKey> = {
+  overview: 'overview',
+  ringkasan: 'overview',
+  music: 'music',
+  musik: 'music',
+  store: 'store',
+  toko: 'store',
+  tiket: 'store',
+  ticket: 'store',
+  reports: 'reports',
+  laporan: 'reports',
+  promo: 'promo',
+  voucher: 'promo',
+  leveling: 'leveling',
+  level: 'leveling',
+  xp: 'leveling',
+  giveaway: 'giveaway',
+  ops: 'ops',
+  inviter: 'ops',
+  growth: 'ops',
+  moderation: 'moderation',
+  moderasi: 'moderation',
+  automod: 'moderation',
+  commands: 'commands',
+  perintah: 'commands',
+  announce: 'announce',
+  pengumuman: 'announce',
+  vercel: 'vercel',
+  settings: 'settings',
+  pengaturan: 'settings',
+};
+
+export function getDashboardPath(tab: DashboardTabKey = 'overview'): string {
+  const slug = DASHBOARD_TAB_SLUGS[tab];
+  return slug ? `/dashboard/${slug}` : '/dashboard';
+}
+
+export function parseAppRoute(
+  pathname: string,
+  hash = ''
+): { viewMode: 'landing' | 'dashboard'; tab: DashboardTabKey } {
+  const cleanPath = (pathname || '/').replace(/\/+$/, '').toLowerCase() || '/';
+  if (cleanPath === '/dashboard') {
+    return { viewMode: 'dashboard', tab: 'overview' };
+  }
+  if (cleanPath.startsWith('/dashboard/')) {
+    const seg = cleanPath.slice('/dashboard/'.length).split('/')[0] ?? '';
+    return { viewMode: 'dashboard', tab: DASHBOARD_SLUG_ALIASES[seg] ?? 'overview' };
+  }
+  const cleanHash = (hash || '').replace(/^#\/?/, '').toLowerCase();
+  if (cleanHash === 'dashboard') {
+    return { viewMode: 'dashboard', tab: 'overview' };
+  }
+  if (cleanHash.startsWith('dashboard/')) {
+    const seg = cleanHash.slice('dashboard/'.length).split('/')[0] ?? '';
+    return { viewMode: 'dashboard', tab: DASHBOARD_SLUG_ALIASES[seg] ?? 'overview' };
+  }
+  return { viewMode: 'landing', tab: 'overview' };
+}
 
 interface StoreLandingPageProps {
   data: DashboardPayload | null;
@@ -264,6 +340,23 @@ export function StoreLandingPage({
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  const handleDashboardLinkClick = (
+    event: MouseEvent<HTMLAnchorElement>,
+    tab: DashboardTabKey = 'overview'
+  ) => {
+    if (
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onOpenDashboard(tab);
+  };
+
   const renderLogo = (sizeClass: string) =>
     logoFailed ? (
       <div
@@ -334,13 +427,13 @@ export function StoreLandingPage({
           </nav>
 
           {/* Zone 3: Single primary action */}
-          <button
-            type="button"
-            onClick={() => onOpenDashboard('overview')}
+          <a
+            href={getDashboardPath('overview')}
+            onClick={(e) => handleDashboardLinkClick(e, 'overview')}
             className="shrink-0 whitespace-nowrap rounded-lg bg-gradient-to-r from-[#0d82e0] to-[#1da1ff] px-4 py-2 text-xs font-bold text-white shadow-[0_6px_18px_-6px_rgba(29,161,255,0.7)] transition-all hover:from-[#1da1ff] hover:to-[#38bdf8]"
           >
             Dashboard
-          </button>
+          </a>
         </div>
       </header>
 
@@ -378,14 +471,14 @@ export function StoreLandingPage({
             </p>
 
             <div className="mt-8 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={() => onOpenDashboard('overview')}
+              <a
+                href={getDashboardPath('overview')}
+                onClick={(e) => handleDashboardLinkClick(e, 'overview')}
                 className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#0d82e0] to-[#38bdf8] px-5 py-2.5 text-sm font-bold text-white shadow-[0_10px_28px_-10px_rgba(56,189,248,0.75)] transition-transform duration-150 hover:-translate-y-0.5 hover:from-[#1da1ff] hover:to-[#7dd3fc]"
               >
                 <ShoppingBag className="h-4 w-4" />
                 Buka Dashboard
-              </button>
+              </a>
               <button
                 type="button"
                 onClick={() => scrollToSection('alur')}
@@ -576,14 +669,14 @@ export function StoreLandingPage({
                         <BadgePercent className="h-3.5 w-3.5" />
                         Cek Promo
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenDashboard('store')}
+                      <a
+                        href={getDashboardPath('store')}
+                        onClick={(e) => handleDashboardLinkClick(e, 'store')}
                         className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#081529] px-3.5 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/50 hover:text-sky-100"
                       >
                         Atur di Dashboard
                         <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
+                      </a>
                     </div>
 
                     {previewResponse && (
@@ -772,10 +865,10 @@ export function StoreLandingPage({
               const Icon = card.icon;
               const isCobalt = card.variant === 'cobalt';
               return (
-                <button
+                <a
                   key={card.title}
-                  type="button"
-                  onClick={() => onOpenDashboard(card.tab)}
+                  href={getDashboardPath(card.tab)}
+                  onClick={(e) => handleDashboardLinkClick(e, card.tab)}
                   className={`group flex h-full flex-col rounded-2xl border p-5 text-left transition-all duration-150 hover:-translate-y-0.5 ${
                     isCobalt
                       ? 'border-sky-400/35 bg-gradient-to-br from-[#0d4a96] via-[#0b356e] to-[#081d3f] text-sky-50 hover:border-sky-300/65'
@@ -803,7 +896,7 @@ export function StoreLandingPage({
                   >
                     {card.description}
                   </p>
-                </button>
+                </a>
               );
             })}
           </div>
@@ -865,14 +958,14 @@ export function StoreLandingPage({
             <p className="mt-2 text-sm text-slate-300">
               Buka Command Console untuk mengatur katalog, tiket, QRIS, promo, giveaway, level XP, dan koneksi server.
             </p>
-            <button
-              type="button"
-              onClick={() => onOpenDashboard('overview')}
+            <a
+              href={getDashboardPath('overview')}
+              onClick={(e) => handleDashboardLinkClick(e, 'overview')}
               className="mt-5 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#0d82e0] to-[#38bdf8] px-6 py-2.5 text-sm font-bold text-white shadow-[0_8px_24px_-8px_rgba(56,189,248,0.7)] transition-all hover:from-[#1da1ff] hover:to-[#7dd3fc]"
             >
               <Layers className="h-4 w-4" />
               Buka Dashboard {storeName}
-            </button>
+            </a>
           </div>
         </div>
       </section>
@@ -899,40 +992,43 @@ export function StoreLandingPage({
               </h4>
               <ul className="mt-3 space-y-2 text-xs text-slate-400">
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                  <a
+                    href="/"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
                     className="hover:text-sky-300"
                   >
                     Beranda
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('overview')}
+                  <a
+                    href={getDashboardPath('overview')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'overview')}
                     className="hover:text-sky-300"
                   >
                     Dashboard
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('store')}
+                  <a
+                    href={getDashboardPath('store')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'store')}
                     className="hover:text-sky-300"
                   >
                     Katalog &amp; Tiket
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('giveaway')}
+                  <a
+                    href={getDashboardPath('giveaway')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'giveaway')}
                     className="hover:text-sky-300"
                   >
                     Giveaway
-                  </button>
+                  </a>
                 </li>
               </ul>
             </div>
@@ -943,40 +1039,40 @@ export function StoreLandingPage({
               </h4>
               <ul className="mt-3 space-y-2 text-xs text-slate-400">
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('promo')}
+                  <a
+                    href={getDashboardPath('promo')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'promo')}
                     className="hover:text-sky-300"
                   >
                     Promo &amp; Voucher
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('leveling')}
+                  <a
+                    href={getDashboardPath('leveling')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'leveling')}
                     className="hover:text-sky-300"
                   >
                     Level &amp; XP
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('ops')}
+                  <a
+                    href={getDashboardPath('ops')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'ops')}
                     className="hover:text-sky-300"
                   >
                     Inviter Tracker
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('moderation')}
+                  <a
+                    href={getDashboardPath('moderation')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'moderation')}
                     className="hover:text-sky-300"
                   >
                     AutoMod &amp; Moderasi
-                  </button>
+                  </a>
                 </li>
               </ul>
             </div>
@@ -1005,13 +1101,13 @@ export function StoreLandingPage({
                   </button>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={() => onOpenDashboard('vercel')}
+                  <a
+                    href={getDashboardPath('vercel')}
+                    onClick={(e) => handleDashboardLinkClick(e, 'vercel')}
                     className="hover:text-sky-300"
                   >
                     Koneksi Vercel
-                  </button>
+                  </a>
                 </li>
               </ul>
             </div>

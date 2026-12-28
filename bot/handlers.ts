@@ -72,6 +72,7 @@ import {
   isAllowedDiscordCdnUrl,
   isBotAdmin,
   isBotModerator,
+  isSafeHttpsUrl,
   memberHasRole,
   renderWelcomeBannerBuffer,
   resolveCustomEmojiShortcodes,
@@ -110,6 +111,7 @@ import {
   buildLoyaltyTopEmbed,
   buildPromoCardEmbed,
   ensurePromoConfig,
+  evaluatePromoForInvoice,
   getTierEmoji,
   isValidPromoCodeFormat,
   normalizePromoCode,
@@ -2374,7 +2376,77 @@ async function buildVerifyPanelPayload(
   };
 }
 
-export async function buildTicketPanelPayload(client: Client, guild: Guild, guildData: GuildViennaData) {
+export const DEFAULT_DASHBOARD_BASE_URL = 'https://linux-store.vercel.app';
+const PANEL_ORDER_DRAFT_TTL_MS = 30 * 60_000;
+
+interface PanelOrderDraft {
+  productId?: string;
+  promoCode?: string;
+  updatedAt: number;
+}
+
+const panelOrderDrafts = new Map<string, PanelOrderDraft>();
+
+function getPanelOrderDraft(guildId: string, userId: string): PanelOrderDraft | null {
+  const key = `${guildId}:${userId}`;
+  const draft = panelOrderDrafts.get(key);
+  if (!draft) return null;
+  if (Date.now() - draft.updatedAt > PANEL_ORDER_DRAFT_TTL_MS) {
+    panelOrderDrafts.delete(key);
+    return null;
+  }
+  return draft;
+}
+
+function setPanelOrderDraft(
+  guildId: string,
+  userId: string,
+  patch: Partial<Pick<PanelOrderDraft, 'productId' | 'promoCode'>>
+): PanelOrderDraft {
+  const key = `${guildId}:${userId}`;
+  const existing = getPanelOrderDraft(guildId, userId) ?? { updatedAt: Date.now() };
+  const next: PanelOrderDraft = {
+    ...existing,
+    ...patch,
+    updatedAt: Date.now(),
+  };
+  panelOrderDrafts.set(key, next);
+  if (panelOrderDrafts.size > 500) {
+    const cutoff = Date.now() - PANEL_ORDER_DRAFT_TTL_MS;
+    for (const [k, v] of panelOrderDrafts.entries()) {
+      if (v.updatedAt < cutoff) panelOrderDrafts.delete(k);
+    }
+  }
+  return next;
+}
+
+export function resolveDashboardStoreUrl(overrideBase?: string | null): string {
+  const candidates = [overrideBase?.trim(), process.env.VERCEL_APP_URL?.trim()];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const safe = isSafeHttpsUrl(candidate);
+    if (safe) {
+      return `${safe.origin}/dashboard/store`;
+    }
+  }
+  return `${DEFAULT_DASHBOARD_BASE_URL}/dashboard/store`;
+}
+
+function getActivePromoList(guildData: GuildViennaData, now = Date.now()): PromoCode[] {
+  return (guildData.promoCodes ?? []).filter(
+    (p) =>
+      p.active &&
+      (p.expiresAt === null || p.expiresAt > now) &&
+      (p.maxUses === 0 || p.usedCount < p.maxUses)
+  );
+}
+
+export async function buildTicketPanelPayload(
+  client: Client,
+  guild: Guild,
+  guildData: GuildViennaData,
+  options?: { dashboardUrl?: string | null }
+) {
   const bannerUrl = guildData.ticketBannerUrl || (process.env.TICKET_BANNER_URL ?? '').trim();
   const files: AttachmentBuilder[] = [];
   let imageAttachmentUrl: string | null = null;
@@ -2387,8 +2459,14 @@ export async function buildTicketPanelPayload(client: Client, guild: Guild, guil
     }
   }
 
-  const rawTitle = guildData.ticket.panelTitle || '୨୧ 𝐓𝐢𝐜𝐤𝐞𝐭 𝐂𝐞𝐧𝐭𝐞𝐫';
-  const rawDesc = guildData.ticket.panelDescription || 'Pilih kategori tiket di bawah.';
+  const rawTitle = guildData.ticket.panelTitle?.trim() || '🛍️ Panel Order · Linux Store';
+  const rawDesc =
+    guildData.ticket.panelDescription?.trim() ||
+    [
+      '• Pilih paket & promo melalui dropdown di bawah',
+      '• Estimasi proses: **5–15 menit setelah ACC** seller',
+      '• Tekan **Buka Tiket Order** untuk membuka tiket privat & QRIS resmi',
+    ].join('\n');
   const resTitle = resolveCustomEmojiShortcodes(rawTitle, client, guild);
   const resDesc = resolveCustomEmojiShortcodes(rawDesc, client, guild);
   const cleanTitle =
@@ -2400,18 +2478,69 @@ export async function buildTicketPanelPayload(client: Client, guild: Guild, guil
       ? resDesc.text.replace(/(?:<a?:[a-zA-Z0-9_]{2,32}:>|(?<!<a?:):[a-zA-Z0-9_]{2,32}:(?!\d+>))/g, '').trim()
       : resDesc.text;
 
-  const footerText = guildData.ticket.panelFooter || '© Guard Sistem Linux Store — We Appreciate Your Support!';
-  // Avoid duplicate footer if description already ends with "-# © Vienna..."
+  const footerText =
+    guildData.ticket.panelFooter || '© Guard Sistem Linux Store — Transaksi Resmi Melalui Tiket & QRIS';
   if (cleanDesc.includes(`-# ${footerText}`)) {
     cleanDesc = cleanDesc.replace(`-# ${footerText}`, '').trim();
   }
 
-  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+  const actionRows: ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>[] = [];
+
+  if (guildData.products.length > 0) {
+    const productSelect = new StringSelectMenuBuilder()
+      .setCustomId('vienna_panel_product_select')
+      .setPlaceholder('Pilih Paket Robux / Produk...')
+      .addOptions(
+        guildData.products.slice(0, 25).map((p) => ({
+          label: `${p.name} · ${p.code}`.slice(0, 100),
+          value: p.id,
+          description: `${formatRupiah(p.price)}${p.sellerName ? ` · Seller: ${p.sellerName}` : ''}`.slice(
+            0,
+            100
+          ),
+        }))
+      );
+    actionRows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(productSelect));
+  }
+
+  const activePromos = getActivePromoList(guildData);
+  if (activePromos.length > 0) {
+    const promoSelect = new StringSelectMenuBuilder()
+      .setCustomId('vienna_panel_promo_select')
+      .setPlaceholder('Promo & Voucher (opsional)...')
+      .addOptions([
+        {
+          label: 'Tanpa voucher promo',
+          value: 'none',
+          description: 'Lanjutkan order tanpa kode potongan harga',
+        },
+        ...activePromos.slice(0, 24).map((p) => {
+          const disc = p.discountType === 'percent' ? `${p.discountValue}%` : formatRupiah(p.discountValue);
+          const quota = p.maxUses > 0 ? ` · sisa ${Math.max(0, p.maxUses - p.usedCount)}` : '';
+          const min = p.minOrder > 0 ? ` · min ${formatRupiah(p.minOrder)}` : '';
+          return {
+            label: `Kode: ${p.code} (-${disc})`.slice(0, 100),
+            value: p.code,
+            description: `Diskon ${disc}${min}${quota}`.slice(0, 100),
+          };
+        }),
+      ]);
+    actionRows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(promoSelect));
+  }
+
+  const dashboardUrl = resolveDashboardStoreUrl(options?.dashboardUrl);
+
+  const buttonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('vienna_ticket_buy')
-      .setEmoji('🛒')
-      .setLabel('Buy')
-      .setStyle(ButtonStyle.Secondary),
+      .setEmoji('🎫')
+      .setLabel('Buka Tiket Order')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('vienna_panel_check_promo')
+      .setEmoji('🏷️')
+      .setLabel('Cek Promo')
+      .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
       .setCustomId('vienna_ticket_report')
       .setEmoji('❗')
@@ -2419,19 +2548,25 @@ export async function buildTicketPanelPayload(client: Client, guild: Guild, guil
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('vienna_ticket_ask')
-      .setEmoji('❔')
+      .setEmoji('❓')
       .setLabel('Ask')
-      .setStyle(ButtonStyle.Secondary)
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setLabel('Atur di Dashboard →')
+      .setStyle(ButtonStyle.Link)
+      .setURL(dashboardUrl)
   );
+  actionRows.push(buttonRow);
 
   const card = buildTextContainer({
     title: cleanTitle,
     description: cleanDesc,
+    accentColor: 0x1da1ff,
     imageUrl: imageAttachmentUrl,
-    imageDescription: 'Banner panel ticket Guard Sistem Linux Store',
+    imageDescription: 'Banner panel order Linux Store',
     imageFirst: true,
     footer: footerText,
-    actionRows: [row],
+    actionRows,
   });
 
   return {
@@ -2502,7 +2637,9 @@ export async function refreshSavedPanelsOnStartup(
           (await guild.channels.fetch(gData.ticket.panelChannelId).catch(() => null));
         if (ch && ch.isTextBased()) {
           const msg = await ch.messages.fetch(gData.ticket.panelMessageId);
-          const payload = await buildTicketPanelPayload(client, guild, gData);
+          const payload = await buildTicketPanelPayload(client, guild, gData, {
+            dashboardUrl: store.bridgeConfig?.vercelAppUrl,
+          });
           if (!msg.embeds?.length && !msg.content) {
             try {
               await msg.edit({ ...payload, attachments: [] });
@@ -4110,7 +4247,9 @@ export async function handleSlashCommand(
       return;
     }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const payload = await buildTicketPanelPayload(client, guild, gData);
+    const payload = await buildTicketPanelPayload(client, guild, gData, {
+      dashboardUrl: store.bridgeConfig?.vercelAppUrl,
+    });
     const msg = await ch.send(payload);
     gData.ticket.panelMessageId = msg.id;
     saveStore(store);
@@ -6263,6 +6402,35 @@ export async function handleButton(
     return;
   }
 
+  if (interaction.customId === 'vienna_panel_check_promo') {
+    const activePromos = getActivePromoList(gData);
+    if (activePromos.length === 0) {
+      await interaction.reply({
+        content: 'Saat ini belum ada kode promo aktif.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const lines = activePromos.slice(0, 15).map((p) => {
+      const disc = p.discountType === 'percent' ? `${p.discountValue}%` : formatRupiah(p.discountValue);
+      const min = p.minOrder > 0 ? ` · min ${formatRupiah(p.minOrder)}` : '';
+      const quota = p.maxUses > 0 ? ` · sisa ${Math.max(0, p.maxUses - p.usedCount)}` : '';
+      const exp = p.expiresAt ? ` · s/d <t:${Math.floor(p.expiresAt / 1000)}:R>` : '';
+      return `• **\`${p.code}\`** — Diskon **${disc}**${min}${quota}${exp}`;
+    });
+    const embed = new EmbedBuilder()
+      .setColor(0x1da1ff)
+      .setTitle(`🏷️ Kode Promo Aktif • ${guild.name}`)
+      .setDescription(lines.join('\n'))
+      .setFooter({ text: 'Pilih voucher di dropdown Panel Order atau pakai /promo pakai <kode> di tiket.' });
+    await interaction.reply({
+      embeds: [embed],
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
   const ticketType = parseTicketButtonType(interaction.customId);
   if (ticketType) {
     const ticketSec = checkUserSecurityGate({
@@ -6331,8 +6499,17 @@ export async function handleButton(
           ? gData.ticket.reportCategoryId
           : gData.ticket.questionCategoryId;
 
-    const selectedInfo = type === 'purchase' ? extractPricelistInfo(interaction, gData) : { name: null, price: 0, matchedProduct: null };
-    const selectedProd = selectedInfo.matchedProduct;
+    const selectedInfo =
+      type === 'purchase' ? extractPricelistInfo(interaction, gData) : { name: null, price: 0, matchedProduct: null };
+    const panelDraft =
+      type === 'purchase' && interaction.customId === 'vienna_ticket_buy'
+        ? getPanelOrderDraft(guild.id, interaction.user.id)
+        : null;
+    const draftProd =
+      !selectedInfo.matchedProduct && panelDraft?.productId
+        ? gData.products.find((p) => p.id === panelDraft.productId) ?? null
+        : null;
+    const selectedProd = selectedInfo.matchedProduct ?? draftProd;
     const resolvedSeller =
       type === 'purchase' && selectedProd
         ? await resolveSellerMember(guild, selectedProd.sellerName, selectedProd.sellerUserId)
@@ -6520,12 +6697,29 @@ export async function handleButton(
       };
       gData.invoices.unshift(newInv);
 
+      let autoPromoMessage = '';
+      if (panelDraft?.promoCode && newInv.amount > 0) {
+        const promoRes = applyPromoCodeToInvoice(gData, panelDraft.promoCode, newInv);
+        if (promoRes.ok) {
+          autoPromoMessage = `\n\n🏷️ Voucher **\`${promoRes.promo.code}\`** otomatis dipasang (**-${formatRupiah(promoRes.discountAmount)}**). Total baru: **${formatRupiah(promoRes.finalAmount)}**.`;
+          void syncPromoAnnouncementMessages({
+            guild,
+            gData,
+            promo: promoRes.promo,
+            botUserId: client.user?.id,
+          }).catch(() => undefined);
+        }
+      }
+      if (panelDraft) {
+        panelOrderDrafts.delete(`${guild.id}:${interaction.user.id}`);
+      }
+
       const welcomeCard = buildPurchaseWelcomeCard({
         userId: interaction.user.id,
         ticketCode: code,
         productName,
         productCode,
-        amount: productPrice,
+        amount: newInv.amount,
         invoiceId,
         products: gData.products,
         sellerName: resolvedSeller.displayName || undefined,
@@ -6541,6 +6735,15 @@ export async function handleButton(
       });
       newInv.invoiceMessageId = sentWelcome.id;
       saveStore(store);
+
+      if (autoPromoMessage) {
+        await ticketChannel
+          .send({
+            content: autoPromoMessage.trim(),
+            allowedMentions: { parse: [] },
+          })
+          .catch(() => undefined);
+      }
 
       const storeStatus = ensureStoreStatus(gData);
       if (gData.ticket.purchaseWelcomeEnabled !== false) {
@@ -7090,7 +7293,9 @@ export async function handleButton(
       purchaseLogChannelId: draft.purchaseLogChannelId,
     };
 
-    const payload = await buildTicketPanelPayload(client, guild, gData);
+    const payload = await buildTicketPanelPayload(client, guild, gData, {
+      dashboardUrl: store.bridgeConfig?.vercelAppUrl,
+    });
     let updatedExisting = false;
     if (gData.ticket.panelMessageId) {
       try {
@@ -7819,6 +8024,127 @@ export async function handleStringSelect(
   interaction: StringSelectMenuInteraction,
   ctx: RuntimeContext
 ): Promise<void> {
+  if (
+    (interaction.customId === 'vienna_panel_product_select' ||
+      interaction.customId === 'vienna_panel_promo_select') &&
+    interaction.guild
+  ) {
+    const store = ctx.getStore();
+    const gData = ensureGuildData(store, interaction.guild.id);
+    const value = interaction.values[0] ?? '';
+
+    if (interaction.customId === 'vienna_panel_product_select') {
+      const prod = gData.products.find((p) => p.id === value);
+      if (!prod) {
+        await interaction.reply({
+          content: 'Produk tidak ditemukan di katalog saat ini.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const draft = setPanelOrderDraft(interaction.guild.id, interaction.user.id, {
+        productId: prod.id,
+      });
+      let promoNote = '';
+      let estimated = prod.price;
+      if (draft.promoCode) {
+        const promoObj = (gData.promoCodes ?? []).find((p) => p.code === draft.promoCode);
+        if (promoObj) {
+          const fakeInv: QrisInvoice = {
+            id: 'preview',
+            ticketCode: 'PREVIEW',
+            channelId: interaction.channelId ?? '',
+            invoiceMessageId: '',
+            reviewMessageId: null,
+            buyerId: interaction.user.id,
+            submittedById: null,
+            product: prod.name,
+            amount: prod.price,
+            proofUrl: null,
+            status: 'unpaid',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          const evalRes = evaluatePromoForInvoice(promoObj, fakeInv);
+          if (evalRes.ok) {
+            estimated = evalRes.finalAmount;
+            promoNote = `\n• Voucher **\`${promoObj.code}\`**: -${formatRupiah(evalRes.discountAmount)}`;
+          } else {
+            promoNote = `\n• Voucher **\`${promoObj.code}\`**: ${evalRes.reason}`;
+          }
+        }
+      }
+      await interaction.reply({
+        content: `🛒 Paket dipilih: **${prod.name}** (\`${prod.code}\`)\n• Harga: **${formatRupiah(prod.price)}**${promoNote}\n• Estimasi total: **${formatRupiah(estimated)}**\n\nKlik tombol **🎫 Buka Tiket Order** di atas untuk membuka tiket privat.`,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    const promoCode = value === 'none' ? undefined : normalizePromoCode(value);
+    const draft = setPanelOrderDraft(interaction.guild.id, interaction.user.id, {
+      promoCode,
+    });
+    if (!promoCode) {
+      await interaction.reply({
+        content: '🏷️ Pilihan voucher direset (tanpa kode promo). Klik **🎫 Buka Tiket Order** untuk melanjutkan.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const selectedProd = draft.productId
+      ? gData.products.find((p) => p.id === draft.productId)
+      : null;
+    if (selectedProd) {
+      const promoObj = (gData.promoCodes ?? []).find((p) => p.code === promoCode);
+      if (!promoObj) {
+        await interaction.reply({
+          content: `⚠️ Voucher **\`${promoCode}\`** tidak ditemukan.`,
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
+      const fakeInv: QrisInvoice = {
+        id: 'preview',
+        ticketCode: 'PREVIEW',
+        channelId: interaction.channelId ?? '',
+        invoiceMessageId: '',
+        reviewMessageId: null,
+        buyerId: interaction.user.id,
+        submittedById: null,
+        product: selectedProd.name,
+        amount: selectedProd.price,
+        proofUrl: null,
+        status: 'unpaid',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      const evalRes = evaluatePromoForInvoice(promoObj, fakeInv);
+      if (evalRes.ok) {
+        await interaction.reply({
+          content: `🏷️ Voucher **\`${promoObj.code}\`** siap dipakai (**-${formatRupiah(evalRes.discountAmount)}**)\n• Paket: **${selectedProd.name}**\n• Estimasi total: **${formatRupiah(evalRes.finalAmount)}**\n\nKlik **🎫 Buka Tiket Order** di atas untuk membuka tiket dengan potongan otomatis.`,
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
+      await interaction.reply({
+        content: `⚠️ Voucher **\`${promoObj.code}\`** belum dapat dipakai untuk **${selectedProd.name}**: ${evalRes.reason}`,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+    await interaction.reply({
+      content: `🏷️ Voucher **\`${promoCode}\`** disimpan sementara. Silakan pilih paket di dropdown **Pilih Paket Robux / Produk** lalu klik **🎫 Buka Tiket Order**.`,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
   if (interaction.customId === 'level_redeem_select' && interaction.guild) {
     const store = ctx.getStore();
     const gData = ensureGuildData(store, interaction.guild.id);

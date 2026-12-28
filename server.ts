@@ -1537,7 +1537,9 @@ app.post('/api/bot/ticket-panel/send', async (req: Request, res: Response) => {
   }
 
   try {
-    const payload = await buildTicketPanelPayload(client, guild, gData);
+    const payload = await buildTicketPanelPayload(client, guild, gData, {
+      dashboardUrl: store.bridgeConfig?.vercelAppUrl,
+    });
     const sent = await channel.send(payload);
     gData.ticket.panelMessageId = sent.id;
     saveStore(store);

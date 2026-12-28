@@ -22,6 +22,7 @@ import {
 import {
   buildManualProductCardPayload,
   buildPurchaseLogCard,
+  buildTicketPanelPayload,
   buildVerifyContainer,
   cleanupDuplicateBotReplies,
   cleanupDuplicateInviterLogs,
@@ -29,6 +30,7 @@ import {
   cleanupDuplicateQrisMessages,
   cleanupDuplicateVouchPrompts,
   cleanupDuplicateWelcomeMessages,
+  resolveDashboardStoreUrl,
   sendVouchPromptIfNeeded,
   getEffectiveSellerRef,
   handleButton,
@@ -103,6 +105,7 @@ import {
   resolveCustomEmojiShortcodes,
   resolveImageOrPinterestUrl,
 } from '../bot/utils.ts';
+import { getDashboardPath, parseAppRoute } from '../src/components/StoreLandingPage.tsx';
 
 test.after(async () => {
   await fs.rm(testDataDirectory, { recursive: true, force: true });
@@ -5363,6 +5366,77 @@ test('resolveFfmpegBinary resolves bundled executable and encodes valid Ogg/Opus
       process.env.FFMPEG_PATH = prevEnv;
     }
   }
+});
+
+test('56) Panel Order Discord ticket panel renders dropdowns + Cek Promo + Dashboard link, and SPA routes map / & /dashboard/<tab>', async () => {
+  assert.deepEqual(parseAppRoute('/'), { viewMode: 'landing', tab: 'overview' });
+  assert.deepEqual(parseAppRoute('/dashboard'), { viewMode: 'dashboard', tab: 'overview' });
+  assert.deepEqual(parseAppRoute('/dashboard/store'), { viewMode: 'dashboard', tab: 'store' });
+  assert.deepEqual(parseAppRoute('/dashboard/toko'), { viewMode: 'dashboard', tab: 'store' });
+  assert.deepEqual(parseAppRoute('/dashboard/musik'), { viewMode: 'dashboard', tab: 'music' });
+  assert.deepEqual(parseAppRoute('/', '#dashboard/promo'), { viewMode: 'dashboard', tab: 'promo' });
+  assert.equal(getDashboardPath('overview'), '/dashboard');
+  assert.equal(getDashboardPath('store'), '/dashboard/store');
+  assert.equal(getDashboardPath('giveaway'), '/dashboard/giveaway');
+
+  assert.equal(resolveDashboardStoreUrl(''), 'https://linux-store.vercel.app/dashboard/store');
+  assert.equal(resolveDashboardStoreUrl('http://localhost:3000'), 'https://linux-store.vercel.app/dashboard/store');
+  assert.equal(
+    resolveDashboardStoreUrl('https://linux-store.vercel.app/'),
+    'https://linux-store.vercel.app/dashboard/store'
+  );
+
+  const client = makeMockClient();
+  const guild = makeMockGuild('guild-panel-order');
+  const store = structuredClone(DEFAULT_STORE);
+  const gData = ensureGuildData(store, guild.id);
+  gData.ticket.panelTitle = '';
+  gData.ticket.panelDescription = '';
+  gData.products = [
+    {
+      id: 'prod-rbx-100',
+      code: 'RBXI-001',
+      name: '100 Robux',
+      price: 20000,
+      description: 'Top-up cepat',
+      imageUrl: '',
+      channelId: 'ch-cat',
+      footer: 'Linux Store',
+      messageId: null,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+  ];
+  gData.promoCodes = [
+    {
+      code: 'GRANDOPENING',
+      description: 'Promo pembukaan',
+      discountType: 'fixed',
+      discountValue: 2000,
+      minOrder: 10000,
+      maxUses: 10,
+      usedCount: 0,
+      expiresAt: null,
+      active: true,
+      createdAt: Date.now(),
+    },
+  ];
+
+  const payload = await buildTicketPanelPayload(client as never, guild as never, gData, {
+    dashboardUrl: 'https://linux-store.vercel.app',
+  });
+  const json = JSON.stringify(payload.components.map((c) => c.toJSON()));
+  assert.match(json, /Panel Order · Linux Store/);
+  assert.match(json, /vienna_panel_product_select/);
+  assert.match(json, /vienna_panel_promo_select/);
+  assert.match(json, /vienna_ticket_buy/);
+  assert.match(json, /Buka Tiket Order/);
+  assert.match(json, /vienna_panel_check_promo/);
+  assert.match(json, /Cek Promo/);
+  assert.match(json, /Atur di Dashboard →/);
+  assert.match(json, /https:\/\/linux-store\.vercel\.app\/dashboard\/store/);
+  assert.match(json, /vienna_ticket_report/);
+  assert.match(json, /vienna_ticket_ask/);
 });
 
 

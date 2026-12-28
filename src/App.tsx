@@ -33,7 +33,12 @@ import { OpsCenterTab } from './components/OpsCenterTab';
 import { SettingsTab } from './components/SettingsTab';
 import { VercelBridgeTab } from './components/VercelBridgeTab';
 import { MusicTab } from './components/MusicTab';
-import { StoreLandingPage, type DashboardTabKey } from './components/StoreLandingPage';
+import {
+  StoreLandingPage,
+  getDashboardPath,
+  parseAppRoute,
+  type DashboardTabKey,
+} from './components/StoreLandingPage';
 import type { DashboardPayload } from './types';
 
 const LOGO_URL = '/assets/aistudio/logo_store_fc783a12.png';
@@ -182,18 +187,12 @@ function formatCompactUptime(ms: number): string {
 }
 
 export default function App() {
-  const [viewMode, setViewMode] = useState<'landing' | 'dashboard'>(() => {
-    if (typeof window === 'undefined') return 'landing';
-    if (window.location.hash === '#dashboard') return 'dashboard';
-    try {
-      return window.localStorage.getItem('linux_store_view') === 'dashboard'
-        ? 'dashboard'
-        : 'landing';
-    } catch {
-      return 'landing';
-    }
-  });
-  const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const initialRoute =
+    typeof window === 'undefined'
+      ? { viewMode: 'landing' as const, tab: 'overview' as DashboardTabKey }
+      : parseAppRoute(window.location.pathname, window.location.hash);
+  const [viewMode, setViewMode] = useState<'landing' | 'dashboard'>(initialRoute.viewMode);
+  const [activeTab, setActiveTab] = useState<TabKey>(initialRoute.tab);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [data, setData] = useState<DashboardPayload | null>(null);
@@ -264,6 +263,22 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.location.hash.toLowerCase().startsWith('#dashboard')) {
+      const normalized = parseAppRoute(window.location.pathname, window.location.hash);
+      window.history.replaceState(null, '', getDashboardPath(normalized.tab));
+    }
+    const syncRoute = () => {
+      const route = parseAppRoute(window.location.pathname, window.location.hash);
+      setViewMode(route.viewMode);
+      setActiveTab(route.tab);
+      setMobileMenuOpen(false);
+    };
+    window.addEventListener('popstate', syncRoute);
+    return () => window.removeEventListener('popstate', syncRoute);
+  }, []);
+
   async function handleReconnect() {
     setReconnecting(true);
     try {
@@ -276,17 +291,21 @@ export default function App() {
 
   function handleSelectTab(tab: TabKey) {
     setActiveTab(tab);
+    setViewMode('dashboard');
     setMobileMenuOpen(false);
+    const nextPath = getDashboardPath(tab);
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState(null, '', nextPath);
+    }
   }
 
   function handleOpenDashboard(tab: DashboardTabKey = 'overview') {
     setActiveTab(tab);
     setViewMode('dashboard');
     setMobileMenuOpen(false);
-    try {
-      window.localStorage.setItem('linux_store_view', 'dashboard');
-    } catch {
-      // Ignore storage failures in restricted contexts
+    const nextPath = getDashboardPath(tab);
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState(null, '', nextPath);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -294,13 +313,8 @@ export default function App() {
   function handleOpenLanding() {
     setViewMode('landing');
     setMobileMenuOpen(false);
-    try {
-      window.localStorage.setItem('linux_store_view', 'landing');
-    } catch {
-      // Ignore storage failures in restricted contexts
-    }
-    if (window.location.hash === '#dashboard') {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.hash)) {
+      window.history.pushState(null, '', '/');
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -338,10 +352,12 @@ export default function App() {
       {/* Brand Lockup */}
       <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-4">
         <a
-          href="#overview"
+          href="/dashboard"
           onClick={(e) => {
-            e.preventDefault();
-            handleSelectTab('overview');
+            if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              handleSelectTab('overview');
+            }
           }}
           className="group flex min-w-0 items-center gap-3"
         >
@@ -378,10 +394,15 @@ export default function App() {
                   const Icon = item.icon;
                   const isActive = activeTab === item.key;
                   return (
-                    <button
+                    <a
                       key={item.key}
-                      type="button"
-                      onClick={() => handleSelectTab(item.key)}
+                      href={getDashboardPath(item.key)}
+                      onClick={(e) => {
+                        if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                          e.preventDefault();
+                          handleSelectTab(item.key);
+                        }
+                      }}
                       aria-current={isActive ? 'page' : undefined}
                       className={`group flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left text-[13px] font-medium transition-all duration-150 ${
                         isActive
@@ -397,7 +418,7 @@ export default function App() {
                         }`}
                       />
                       <span className="truncate whitespace-nowrap">{item.label}</span>
-                    </button>
+                    </a>
                   );
                 })}
               </div>
@@ -408,14 +429,19 @@ export default function App() {
 
       {/* Live Bot Status Footer */}
       <div className="space-y-2 border-t border-slate-800/80 p-3.5">
-        <button
-          type="button"
-          onClick={handleOpenLanding}
+        <a
+          href="/"
+          onClick={(e) => {
+            if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              e.preventDefault();
+              handleOpenLanding();
+            }
+          }}
           className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-sky-400/35 hover:text-sky-100"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           Beranda Toko
-        </button>
+        </a>
         <div className="rounded-xl border border-slate-800/90 bg-slate-950/65 p-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
