@@ -4,8 +4,16 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/$1"
+      "source": "/api/aistudio-sync",
+      "destination": "/api/aistudio-sync"
+    },
+    {
+      "source": "/api/bot/(.*)",
+      "destination": "/api/proxy?__path=$1"
+    },
+    {
+      "source": "/api/bridge/(.*)",
+      "destination": "/api/proxy?__prefix=bridge&__path=$1"
     },
     {
       "source": "/((?!api/).*)",

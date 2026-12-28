@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ComponentType } from 'react';
 import {
+  ArrowLeft,
   BarChart3,
   ChevronRight,
   Gavel,
@@ -32,6 +33,7 @@ import { OpsCenterTab } from './components/OpsCenterTab';
 import { SettingsTab } from './components/SettingsTab';
 import { VercelBridgeTab } from './components/VercelBridgeTab';
 import { MusicTab } from './components/MusicTab';
+import { StoreLandingPage, type DashboardTabKey } from './components/StoreLandingPage';
 import type { DashboardPayload } from './types';
 
 const LOGO_URL = '/assets/aistudio/logo_store_fc783a12.png';
@@ -180,6 +182,17 @@ function formatCompactUptime(ms: number): string {
 }
 
 export default function App() {
+  const [viewMode, setViewMode] = useState<'landing' | 'dashboard'>(() => {
+    if (typeof window === 'undefined') return 'landing';
+    if (window.location.hash === '#dashboard') return 'dashboard';
+    try {
+      return window.localStorage.getItem('linux_store_view') === 'dashboard'
+        ? 'dashboard'
+        : 'landing';
+    } catch {
+      return 'landing';
+    }
+  });
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
@@ -264,6 +277,32 @@ export default function App() {
   function handleSelectTab(tab: TabKey) {
     setActiveTab(tab);
     setMobileMenuOpen(false);
+  }
+
+  function handleOpenDashboard(tab: DashboardTabKey = 'overview') {
+    setActiveTab(tab);
+    setViewMode('dashboard');
+    setMobileMenuOpen(false);
+    try {
+      window.localStorage.setItem('linux_store_view', 'dashboard');
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleOpenLanding() {
+    setViewMode('landing');
+    setMobileMenuOpen(false);
+    try {
+      window.localStorage.setItem('linux_store_view', 'landing');
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+    if (window.location.hash === '#dashboard') {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   const currentNav = FLAT_NAV.find((item) => item.key === activeTab) ?? FLAT_NAV[0];
@@ -368,7 +407,15 @@ export default function App() {
       </nav>
 
       {/* Live Bot Status Footer */}
-      <div className="border-t border-slate-800/80 p-3.5">
+      <div className="space-y-2 border-t border-slate-800/80 p-3.5">
+        <button
+          type="button"
+          onClick={handleOpenLanding}
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-sky-400/35 hover:text-sky-100"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Beranda Toko
+        </button>
         <div className="rounded-xl border border-slate-800/90 bg-slate-950/65 p-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -410,6 +457,15 @@ export default function App() {
       </div>
     </div>
   );
+
+  if (viewMode === 'landing') {
+    return (
+      <StoreLandingPage
+        data={data}
+        onOpenDashboard={handleOpenDashboard}
+      />
+    );
+  }
 
   return (
     <div className="flex min-h-screen text-slate-100">
