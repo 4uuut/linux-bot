@@ -1889,6 +1889,7 @@ async function resolvePlayableResource(
   }
 
   // 2. Direct SoundCloud link -> native SoundCloud stream first!
+  let fallbackFailureReason = '';
   if (track.source === 'soundcloud' && isSafeHttpsUrl(track.url) && SOUNDCLOUD_HOSTS.has(new URL(track.url).hostname.toLowerCase())) {
     const scDirect = await resolveSoundCloudStreamByUrl(track.url);
     if (!stillCurrent()) throw new Error('Pemutaran dibatalkan.');
@@ -1898,8 +1899,8 @@ async function resolvePlayableResource(
           resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: scDirect.streamUrl }, generation),
           engineLabel: 'SoundCloud',
         };
-      } catch {
-        // Fall through to search fallbacks
+      } catch (err) {
+        fallbackFailureReason = err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -1930,6 +1931,7 @@ async function resolvePlayableResource(
   };
 
   const maybeTripYouTubeCooldown = (reason: string) => {
+    if (/ffmpeg|enoent/i.test(reason)) return;
     if (/403|not a bot|sign in|timeout|visionos|forbidden/i.test(reason)) {
       youtubeAudioBlockedUntil = Date.now() + YOUTUBE_AUDIO_COOLDOWN_MS;
     }
@@ -2008,8 +2010,8 @@ async function resolvePlayableResource(
           resource: await spawnVerifiedOpusResource(session, { kind: 'url', url: scFallback.streamUrl }, generation),
           engineLabel: 'SoundCloud',
         };
-      } catch {
-        // Continue to Audius fallback if this SoundCloud stream failed to yield audio bytes
+      } catch (err) {
+        fallbackFailureReason = err instanceof Error ? err.message : String(err);
       }
     }
   }
@@ -2035,10 +2037,11 @@ async function resolvePlayableResource(
     }
   }
 
+  const finalReason = ytFailureReason || fallbackFailureReason || 'sumber tidak tersedia';
   throw new Error(
     ytFailureReason.includes('not a bot')
       ? `YouTube memblokir IP server untuk lagu "${track.title}" dan alternatif tidak ditemukan di SoundCloud/Audius.`
-      : `Tidak dapat memutar audio untuk "${track.title}" (${ytFailureReason || 'sumber tidak tersedia'}).`
+      : `Tidak dapat memutar audio untuk "${track.title}" (${finalReason}).`
   );
 }
 
